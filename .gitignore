@@ -29,3 +29,6 @@ test_temp/
 # UltraEdit backup files
 *.bak
 
+
+# Python virtual environments (.venv, .venv-wsl, .venv-win, ...)
+.venv*/
