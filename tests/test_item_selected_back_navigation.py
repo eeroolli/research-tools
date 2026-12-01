@@ -221,10 +221,19 @@ def test_process_paper_back_from_match_list_does_not_move_pdf_to_manual(
     )
     daemon.prompt_for_year = lambda metadata, force_prompt=False: {**metadata, "_year_confirmed": True}
     daemon.prompt_for_document_type = lambda metadata: metadata
+    # Back from the match list re-confirms the document type; keep the extracted type.
+    doc_type_confirms = {"count": 0}
+
+    def _confirm_doc_type(metadata):
+        doc_type_confirms["count"] += 1
+        return {**metadata, "_type_confirmed": True}
+
+    daemon.confirm_document_type_early = _confirm_doc_type
     daemon.service_manager = SimpleNamespace(ensure_grobid_ready=lambda: False, grobid_ready=False, grobid_client=None)
     daemon.local_zotero = object()
 
-    # Simulate: select item -> item flow returns back_to_item_selection -> user hits 'z' in match list -> then selects item again.
+    # Simulate: select item -> item flow returns back_to_item_selection -> user hits 'z' in match list
+    # -> document type is re-confirmed -> then selects item again.
     search_results = iter(
         [
             (
@@ -255,6 +264,7 @@ def test_process_paper_back_from_match_list_does_not_move_pdf_to_manual(
     result = daemon.process_paper(pdf_path)
 
     assert result is None
+    assert doc_type_confirms["count"] >= 1
     assert moved_manual["count"] == 0
     assert moved_skipped["count"] == 0
     assert moved_done["count"] == 0
