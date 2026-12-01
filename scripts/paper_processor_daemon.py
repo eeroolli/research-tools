@@ -7680,12 +7680,11 @@ class PaperProcessorDaemon:
     def _save_preprocessed_pdf(self, doc, out_path: Path) -> None:
         """Save a PyMuPDF document to a preprocessed temp path, overwriting safely on Windows.
 
-        Saves to a sibling .tmp.pdf file then atomically replaces the target so Sumatra
-        (or other viewers) do not block in-place overwrites.
+        Saves to a sibling .tmp.pdf file then replaces the target. Tabs are closed
+        only when that replace is blocked by a file lock, so an open scan is not
+        dismissed just because a previous preprocessed file is still on disk.
         """
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        if out_path.exists():
-            self._close_pdf_viewer()
 
         tmp_path = out_path.with_suffix('.tmp.pdf')
         try:
@@ -8636,6 +8635,9 @@ class PaperProcessorDaemon:
         if total_pages < 2:
             print("ℹ️  PDF has fewer than 2 pages — nothing to trim.")
             return pdf_path, []
+
+        # Split save may have closed tabs to unlock an older preprocessed file.
+        self._open_pdf_in_viewer(pdf_path)
         
         print("\n" + "=" * 70)
         print(Colors.colorize("OPTIONAL: TRIM PAGES", ColorScheme.PAGE_TITLE))
@@ -9239,33 +9241,59 @@ class PaperProcessorDaemon:
     def _send_owned_sumatra_dde(self, dde_cmd: str) -> bool:
         """Send a DDE command to the daemon-owned Sumatra (-appdata) instance.
 
-        Invokes Sumatra as an argv list so a Path with spaces stays one argument.
-        DDE Open("…") quoting/escaping lives inside the payload (Sumatra protocol),
-        not in a PowerShell command string.
+        Sumatra's ``-dde`` flag calls FindWindow on the shared frame class, so the
+        command lands in whichever Sumatra is first (often the normal one). Post
+        WM_COPYDATA to the frame that belongs to the owned PID instead.
         """
         cmd = (dde_cmd or "").strip()
         if not cmd:
             return False
-        exe = self._sumatra_exe()
-        if not exe:
-            self.logger.debug("SumatraPDF.exe not found")
+        hwnd = self._wait_for_owned_sumatra_hwnd(timeout_s=2.0)
+        if not hwnd:
+            self.logger.debug("Owned Sumatra frame not found for DDE")
             return False
-        appdata = str(self._sumatra_appdata_dir())
+        return self._post_sumatra_dde(hwnd, cmd)
+
+    def _post_sumatra_dde(self, hwnd: int, dde_cmd: str) -> bool:
+        """Deliver a DDE command string to one Sumatra frame (kCopyDataDdeW)."""
+        if sys.platform != 'win32' or not hwnd or not dde_cmd:
+            return False
         try:
-            result = subprocess.run(
-                [exe, "-appdata", appdata, "-dde", cmd],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                timeout=8,
-                text=True,
+            import ctypes
+            from ctypes import wintypes
+
+            class COPYDATASTRUCT(ctypes.Structure):
+                _fields_ = [
+                    ("dwData", ctypes.c_size_t),
+                    ("cbData", wintypes.DWORD),
+                    ("lpData", ctypes.c_void_p),
+                ]
+
+            user32 = ctypes.windll.user32
+            user32.SendMessageTimeoutW.argtypes = [
+                wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_void_p,
+                wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+            ]
+            user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+
+            buf = ctypes.create_unicode_buffer(dde_cmd)
+            cds = COPYDATASTRUCT()
+            cds.dwData = 0x44646557  # 'DdeW'
+            cds.cbData = ctypes.sizeof(buf)
+            cds.lpData = ctypes.addressof(buf)
+            result = ctypes.c_size_t()
+            ok = user32.SendMessageTimeoutW(
+                int(hwnd), 0x004A, 0, ctypes.addressof(cds),
+                0x0002, 8000, ctypes.byref(result),
             )
-            if result.returncode == 0:
+            if ok and result.value:
                 return True
-            if result.stderr:
-                self.logger.debug(f"Owned Sumatra DDE stderr: {result.stderr.strip()}")
+            self.logger.debug(
+                f"Owned Sumatra DDE not handled (hwnd={hwnd}, ok={ok}, result={result.value})"
+            )
             return False
         except Exception as e:
-            self.logger.debug(f"Failed owned Sumatra DDE '{cmd}': {e}")
+            self.logger.debug(f"Failed owned Sumatra DDE '{dde_cmd}': {e}")
             return False
 
     def _send_sumatra_command(self, command_id: str, file_path: Optional[Path] = None) -> bool:
@@ -9295,11 +9323,24 @@ class PaperProcessorDaemon:
         return False
 
     def _ensure_owned_sumatra(self) -> bool:
-        """Launch the daemon-owned Sumatra once and position it on the left half."""
+        """Launch the daemon-owned Sumatra once and position it on the left half.
+
+        A live PID is not enough: Open/CmdExit need SUMATRA_PDF_FRAME. If the
+        window was closed (or ReuseInstance left a dead launcher PID), adopt a
+        surviving -appdata frame or relaunch.
+        """
         if sys.platform != 'win32':
             return False
         if self._owned_sumatra_alive():
-            return True
+            hwnd = self._wait_for_owned_sumatra_hwnd(timeout_s=0.5)
+            if hwnd:
+                if not self._owned_sumatra_positioned:
+                    self._position_owned_sumatra_window(hwnd)
+                    self._owned_sumatra_positioned = True
+                return True
+            # Process exists but no frame (closed window / stale launcher PID).
+            self._owned_sumatra_pid = None
+            self._owned_sumatra_positioned = False
 
         exe = self._sumatra_exe()
         if not exe:
@@ -9330,34 +9371,106 @@ class PaperProcessorDaemon:
             self._owned_sumatra_positioned = True
         else:
             self.logger.warning("Owned Sumatra window not found for initial positioning")
-        return self._owned_sumatra_alive()
+        return bool(hwnd)
+
+    def _find_sumatra_frame_hwnd(self, pid: int) -> Optional[int]:
+        """Visible SUMATRA_PDF_FRAME for this PID, or None.
+
+        Process.MainWindowHandle is often a tooltip (tooltips_class32), which
+        cannot open a document.
+        """
+        if sys.platform != 'win32' or not pid:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+            user32.GetWindowThreadProcessId.argtypes = [
+                wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
+            ]
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+
+            found: list[int] = []
+
+            def _callback(hwnd, _lparam):
+                wnd_pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wnd_pid))
+                if wnd_pid.value != int(pid) or not user32.IsWindowVisible(hwnd):
+                    return True
+                cls = ctypes.create_unicode_buffer(64)
+                user32.GetClassNameW(hwnd, cls, 64)
+                if cls.value == "SUMATRA_PDF_FRAME":
+                    found.append(int(hwnd))
+                    return False
+                return True
+
+            enum_proc = WNDENUMPROC(_callback)
+            user32.EnumWindows(enum_proc, 0)
+            return found[0] if found else None
+        except Exception:
+            return None
+
+    def _owned_sumatra_pids_for_appdata(self) -> list[int]:
+        """PIDs of SumatraPDF whose command line includes this daemon's -appdata dir."""
+        if sys.platform != 'win32':
+            return []
+        try:
+            appdata = str(self._sumatra_appdata_dir())
+            needle = appdata.replace("'", "''")
+            ps = (
+                f"$needle = '{needle}'.ToLowerInvariant(); "
+                "Get-CimInstance Win32_Process -Filter \"Name='SumatraPDF.exe'\" | "
+                "ForEach-Object { "
+                "  $cl = $_.CommandLine; "
+                "  if ($cl -and $cl.ToLowerInvariant().Contains($needle)) { $_.ProcessId } "
+                "}"
+            )
+            result = subprocess.run(
+                ['powershell.exe', '-NoProfile', '-Command', ps],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                text=True,
+            )
+            pids: list[int] = []
+            for line in (result.stdout or '').splitlines():
+                line = line.strip()
+                if line.isdigit():
+                    pids.append(int(line))
+            return pids
+        except Exception:
+            return []
 
     def _wait_for_owned_sumatra_hwnd(self, timeout_s: float = 5.0) -> Optional[int]:
-        """Return MainWindowHandle for the owned Sumatra PID, or None."""
+        """Return the owned Sumatra frame handle, or None.
+
+        With ReuseInstance, a second launch can exit after handing off to an
+        already-running -appdata process. If the stored PID has no frame, adopt
+        that surviving process when it has SUMATRA_PDF_FRAME.
+        """
         pid = getattr(self, '_owned_sumatra_pid', None)
         if not pid:
             return None
         deadline = time.time() + timeout_s
         while time.time() < deadline:
-            try:
-                ps = (
-                    f"$p = Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue; "
-                    "if ($p -and $p.MainWindowHandle -ne 0) { "
-                    "Write-Host $p.MainWindowHandle.ToString() "
-                    "} else { Write-Host '0' }"
-                )
-                result = subprocess.run(
-                    ['powershell.exe', '-NoProfile', '-Command', ps],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                    text=True,
-                )
-                raw = (result.stdout or '').strip()
-                if raw and raw != '0':
-                    return int(raw)
-            except Exception:
-                pass
+            hwnd = self._find_sumatra_frame_hwnd(int(pid))
+            if hwnd:
+                return hwnd
+            for other in self._owned_sumatra_pids_for_appdata():
+                if other == int(pid):
+                    continue
+                hwnd = self._find_sumatra_frame_hwnd(other)
+                if hwnd:
+                    self._owned_sumatra_pid = other
+                    self.logger.info(
+                        f"Adopted owned Sumatra PID {other} (ReuseInstance handoff)"
+                    )
+                    return hwnd
             time.sleep(0.25)
         return None
 

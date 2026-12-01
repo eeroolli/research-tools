@@ -122,13 +122,67 @@ def test_ensure_owned_sumatra_launches_with_appdata(monkeypatch, tmp_path: Path)
 def test_ensure_owned_sumatra_reuses_running_process(monkeypatch) -> None:
     daemon = _make_daemon()
     daemon._owned_sumatra_pid = 7
+    daemon._owned_sumatra_positioned = True
     monkeypatch.setattr("scripts.paper_processor_daemon.sys.platform", "win32")
     monkeypatch.setattr(daemon, "_owned_sumatra_alive", lambda: True)
+    monkeypatch.setattr(daemon, "_wait_for_owned_sumatra_hwnd", lambda timeout_s=0.5: 88)
     popen = MagicMock()
     monkeypatch.setattr("scripts.paper_processor_daemon.subprocess.Popen", popen)
 
     assert daemon._ensure_owned_sumatra() is True
     popen.assert_not_called()
+
+
+def test_ensure_owned_sumatra_relaunches_when_frame_missing(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """Alive PID without SUMATRA_PDF_FRAME must relaunch, not report success."""
+    daemon = _make_daemon()
+    daemon._owned_sumatra_pid = 111
+    daemon._owned_sumatra_positioned = True
+    exe = tmp_path / "SumatraPDF.exe"
+    exe.write_bytes(b"")
+    appdata = tmp_path / "sumatra-daemon"
+    appdata.mkdir()
+
+    monkeypatch.setattr("scripts.paper_processor_daemon.sys.platform", "win32")
+    monkeypatch.setattr(daemon, "_sumatra_exe", lambda: str(exe))
+    monkeypatch.setattr(daemon, "_sumatra_appdata_dir", lambda: appdata)
+
+    alive = {"value": True}
+    monkeypatch.setattr(daemon, "_owned_sumatra_alive", lambda: alive["value"])
+
+    wait_calls: list[float] = []
+
+    def _wait(timeout_s: float = 5.0) -> Optional[int]:
+        wait_calls.append(timeout_s)
+        # First call: process alive but no frame. After relaunch: frame appears.
+        if len(wait_calls) == 1:
+            return None
+        return 99
+
+    monkeypatch.setattr(daemon, "_wait_for_owned_sumatra_hwnd", _wait)
+    positioned: list[int] = []
+    monkeypatch.setattr(
+        daemon, "_position_owned_sumatra_window", lambda hwnd: positioned.append(hwnd)
+    )
+
+    fake_proc = SimpleNamespace(pid=4242)
+
+    def _popen_side_effect(*args, **kwargs):
+        alive["value"] = True
+        return fake_proc
+
+    popen = MagicMock(side_effect=_popen_side_effect)
+    monkeypatch.setattr("scripts.paper_processor_daemon.subprocess.Popen", popen)
+
+    assert daemon._ensure_owned_sumatra() is True
+    popen.assert_called_once()
+    assert daemon._owned_sumatra_pid == 4242
+    assert positioned == [99]
+    assert daemon._owned_sumatra_positioned is True
+    assert wait_calls[0] == 0.5
+    assert wait_calls[1] == 5.0
 
 
 def test_open_pdf_in_viewer_uses_quiet_dde_open(monkeypatch, tmp_path: Path) -> None:
