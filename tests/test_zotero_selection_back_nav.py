@@ -250,6 +250,25 @@ def test_search_action_keeps_selected_authors_not_all_authors(
     assert "Grade Working Group for The" not in search_calls[1]["authors"]
 
 
+def test_review_search_params_author_edit_sets_flag(
+    daemon: PaperProcessorDaemon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Editing authors in review_search_params returns authors_edited=True."""
+    import builtins
+
+    daemon.author_validator = None
+    # e → 1 → type name → Done → Enter search
+    answers = iter(["e", "1", "David Hackett Fischer", "", ""])
+    monkeypatch.setattr(builtins, "input", lambda *_a, **_k: next(answers))
+    _t, authors, _y, _j, skip, back, edited = daemon.review_search_params(
+        None, ["David, In", "Fischer, Hackett"], "1970", None
+    )
+    assert edited is True
+    assert authors == ["David Hackett Fischer"]
+    assert skip is False
+    assert back is False
+
+
 def test_skip_author_select_runs_title_metadata_search(
     daemon: PaperProcessorDaemon,
 ) -> None:

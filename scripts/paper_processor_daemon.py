@@ -49,6 +49,7 @@ from shared_tools.zotero.local_search import ZoteroLocalSearch
 from shared_tools.utils.filename_generator import FilenameGenerator
 from shared_tools.utils.author_extractor import AuthorExtractor
 from shared_tools.utils.author_name_splitter import as_name_str
+from shared_tools.utils.author_name import parse_author_list, parse_author_name
 from shared_tools.utils.text_ignore import sanitize_text
 from shared_tools.utils.grobid_validator import GrobidValidator
 from shared_tools.utils.author_filter import AuthorFilter
@@ -1377,14 +1378,19 @@ class PaperProcessorDaemon:
                         if author_info.get('alternatives'):
                             alts = ', '.join(author_info['alternatives'][:2])
                             print(f"       Other options: {alts}")
+                    weak_names = set()
                     for author_info in validation.get('weak_author_matches', []):
                         author_name = author_info.get('name', '')
+                        weak_names.add((author_name or '').casefold())
                         author_display = Colors.colorize(author_name, color) if color else author_name
                         print(f"    ⚠️  {author_display} (possible Zotero match, unconfirmed)")
                         if author_info.get('alternatives'):
                             alts = ', '.join(author_info['alternatives'][:2])
                             print(f"       Possible matches: {alts}")
                     for author_info in validation['unknown_authors']:
+                        # Skip if already shown as weak surname hint
+                        if (author_info.get('name') or '').casefold() in weak_names:
+                            continue
                         author_display = Colors.colorize(author_info['name'], color) if color else author_info['name']
                         print(f"    🆕 {author_display} (new author)")
                 else:
@@ -1727,7 +1733,9 @@ class PaperProcessorDaemon:
                 # Year only - prompt for author
                 print("\n📝 No authors or title found - please provide author name")
                 print("   (Cannot search effectively with year alone)")
-                author_input = input("First author's last name (or 'z' to skip, 'r' to restart): ").strip()
+                author_input = input(
+                    "First author (full name, initials, or surname; 'z' skip, 'r' restart): "
+                ).strip()
                 
                 if author_input.lower() == 'r':
                     return ('restart', None, metadata)
@@ -1735,9 +1743,10 @@ class PaperProcessorDaemon:
                     print("❌ No authors provided - cannot search")
                     return ('none', None, metadata)
                 elif author_input:
-                    # Add author to metadata and continue with author+year search
-                    metadata['authors'] = [author_input]
-                    self.logger.info(f"User provided author: {author_input}")
+                    resolved = self._resolve_typed_authors(author_input)
+                    metadata['authors'] = resolved if resolved else [author_input]
+                    metadata['_authors_user_edited'] = True
+                    self.logger.info(f"User provided author: {metadata['authors']}")
                     has_author = True
                     used_components = ["author", "year"]
                     # Will continue to author selection and search below
@@ -1806,13 +1815,17 @@ class PaperProcessorDaemon:
                 # If user doesn't select from matches, allow them to provide author for more refined search
                 if not has_author:
                     print("\n💡 No match selected. You can provide author name for more refined search.")
-                    author_input = input("First author's last name (or Enter to skip, 'r' to restart): ").strip()
+                    author_input = input(
+                        "First author (full name, initials, or surname; Enter=skip, 'r'=restart): "
+                    ).strip()
                     
                     if author_input.lower() == 'r':
                         return ('restart', None, metadata)
                     elif author_input:
-                        metadata['authors'] = [author_input]
-                        self.logger.info(f"User provided author for refined search: {author_input}")
+                        resolved = self._resolve_typed_authors(author_input)
+                        metadata['authors'] = resolved if resolved else [author_input]
+                        metadata['_authors_user_edited'] = True
+                        self.logger.info(f"User provided author for refined search: {metadata['authors']}")
                         has_author = True
                         # Continue to author-based search below
                     else:
@@ -1822,12 +1835,18 @@ class PaperProcessorDaemon:
                 # No matches from title/year search
                 if not has_author:
                     print("\n💡 No matches found. You can provide author name for refined search.")
-                    author_input = input("First author's last name (or Enter to skip, 'r' to restart): ").strip()
+                    author_input = input(
+                        "First author (full name, initials, or surname; Enter=skip, 'r'=restart): "
+                    ).strip()
                     if author_input.lower() == 'r':
                         return ('restart', None, metadata)
                     elif author_input:
-                        metadata['authors'] = [author_input]
-                        self.logger.info(f"User provided author for refined search (no initial matches): {author_input}")
+                        resolved = self._resolve_typed_authors(author_input)
+                        metadata['authors'] = resolved if resolved else [author_input]
+                        metadata['_authors_user_edited'] = True
+                        self.logger.info(
+                            f"User provided author for refined search (no initial matches): {metadata['authors']}"
+                        )
                         has_author = True
                     else:
                         # No author refinement provided - continue with unified no-match decision menu.
@@ -1872,25 +1891,14 @@ class PaperProcessorDaemon:
                 else:
                     metadata['_all_authors'] = selected_authors.copy()
                 
-                # Search by selected authors with year filter
-                # Extract last names for search
+                # Search by selected authors with year filter.
+                # Pass full author strings (initials OK); ZoteroLocalSearch parses surnames.
+                # Keep author_lastnames for display; prefer parse_author_name.
                 author_lastnames = []
                 for author in selected_authors:
-                    # Handle "Lastname, FirstName" or "FirstName Lastname" format
-                    if ',' in author:
-                        # "Schultz, P" -> "Schultz"
-                        lastname = author.split(',')[0].strip()
-                    elif ' ' in author:
-                        # "P. Wesley Schultz" -> "Schultz"
-                        lastname = author.split()[-1]
-                    else:
-                        # "Schultz" -> "Schultz"
-                        lastname = author
-                    
-                    # Normalize lastname: remove OCR error characters (bullets, unusual punctuation)
-                    # Keep alphanumeric, spaces, hyphens, apostrophes, and periods
+                    parsed = parse_author_name(author)
+                    lastname = parsed.last_name or author
                     lastname = re.sub(r'[^\w\s\-\'\.]', '', lastname).strip()
-                    
                     author_lastnames.append(lastname)
 
                 # If user selected an author we can already resolve exactly from Zotero,
@@ -1957,7 +1965,9 @@ class PaperProcessorDaemon:
                     seen_attempts.add(key)
                     attempts.append(spec)
                 
-                author_arrow_str = ' → '.join([a.split()[-1] for a in selected_authors])
+                author_arrow_str = ' → '.join(
+                    [(parse_author_name(a).last_name or a.split()[-1]) for a in selected_authors]
+                )
 
                 def _item_key(item: dict) -> str:
                     return str(item.get('key') or item.get('item_key') or '')
@@ -1982,7 +1992,7 @@ class PaperProcessorDaemon:
                     if spec['notice']:
                         print(f"\n{spec['notice']}")
                     matches = self.local_zotero.search_by_authors_ordered(
-                        author_lastnames,
+                        selected_authors,
                         year=target_year,
                         limit=10,
                         document_type=target_type,
@@ -2960,8 +2970,10 @@ class PaperProcessorDaemon:
         
         metadata = partial_metadata.copy()
         
-        # Get author
-        author = input("First author's last name (or 'z' to skip, 'r' to restart): ").strip()
+        # Get author (full name, initials, or surname)
+        author = input(
+            "First author (full name, initials, or surname; 'z' skip, 'r' restart): "
+        ).strip()
         if author.lower() == 'z':
             # Skip author entry
             pass
@@ -2969,11 +2981,14 @@ class PaperProcessorDaemon:
             # Restart - return special marker
             return {'_restart': True}
         elif author:
-            metadata['authors'] = [author]
+            resolved = self._resolve_typed_authors(author)
+            metadata['authors'] = resolved if resolved else [author]
+            metadata['_authors_user_edited'] = True
+            search_name = metadata['authors'][0]
             
             # Search local Zotero by author
-            print(f"\n🔍 Searching Zotero for papers by '{author}'...")
-            author_matches = self.local_zotero.search_by_author(author)
+            print(f"\n🔍 Searching Zotero for papers by '{search_name}'...")
+            author_matches = self.local_zotero.search_by_author(search_name)
             
             if author_matches is None:
                 print("\n⚠️  Zotero database is currently locked or unavailable – cannot search for existing items by this author.")
@@ -3050,27 +3065,178 @@ class PaperProcessorDaemon:
         print("\n✅ Manual metadata entry complete")
         return metadata
     
+    def _resolve_typed_authors(self, raw: str) -> List[str]:
+        """Parse user-typed author string(s) into a list of display names.
+
+        Accepts D. Fischer, DH Fischer, D.H. Fischer, [Fischer, David Hacket],
+        David Hacket Fischer, and multi-author input separated by ``;`` / ``and``.
+        """
+        new_list = parse_author_list(raw)
+        if not new_list:
+            return []
+        if not self.author_validator:
+            return new_list
+        resolved = []
+        for name in new_list:
+            entries = self.author_validator.resolve_list_entries(name)
+            if len(entries) == 1:
+                resolved.append(entries[0].get("name") or name)
+                continue
+            if len(entries) > 1:
+                print(f'\n  Zotero matches for "{name}":')
+                for i, entry in enumerate(entries[:10], 1):
+                    print(f"    [{i}] {entry.get('name')}")
+                print("  [0] Keep as entered")
+                try:
+                    from shared_tools.ui.input_timeout import drain_stdin
+                    drain_stdin(max_lines=3, timeout_per_line=0.05)
+                    pick = input("Your choice: ").strip()
+                except (KeyboardInterrupt, EOFError):
+                    pick = "0"
+                if pick.isdigit():
+                    idx = int(pick)
+                    if 1 <= idx <= len(entries):
+                        resolved.append(entries[idx - 1].get("name") or name)
+                        continue
+                resolved.append(name)
+                continue
+            resolved.append(name)
+        return resolved if resolved else new_list
+
     def review_search_params(
         self,
         title: Optional[str],
         authors: Optional[List[str]],
         year_str: Optional[str],
         journal: Optional[str],
-    ) -> Tuple[Optional[str], Optional[List[str]], Optional[str], Optional[str], bool, bool]:
+    ) -> Tuple[Optional[str], Optional[List[str]], Optional[str], Optional[str], bool, bool, bool]:
         """Show search parameters and let user confirm, edit, or skip online search.
 
         Returns:
-            (title, authors, year_str, journal, skip_search, go_back)
+            (title, authors, year_str, journal, skip_search, go_back, authors_edited)
             skip_search is True if user chose to skip online search.
             go_back is True if user chose to return to previous step.
+            authors_edited is True if the user changed Author(s).
         """
+        authors_edited = False
+
         def fmt(s: Optional[str]) -> str:
             return s if (s and str(s).strip()) else "(none)"
 
         def fmt_authors(a: Optional[List[str]]) -> str:
             if not a or not isinstance(a, list):
                 return "(none)"
-            return ", ".join(str(x).strip() for x in a if x and str(x).strip()) or "(none)"
+            # Use "; " so Last, First names are not mistaken for separate authors
+            return "; ".join(str(x).strip() for x in a if x and str(x).strip()) or "(none)"
+
+        def edit_authors_prompt() -> None:
+            nonlocal authors, authors_edited
+            current = fmt_authors(authors)
+            try:
+                from shared_tools.ui.input_timeout import drain_stdin
+                drain_stdin(max_lines=3, timeout_per_line=0.05)
+                print(
+                    "Tip: Accepts D. Fischer, DH Fischer, D.H. Fischer, "
+                    "[Fischer, David Hacket], David Hacket Fischer; "
+                    "separate multiple authors with ';' or 'and'."
+                )
+                new_val = input(f"Author(s) [{current}]: ")
+            except (KeyboardInterrupt, EOFError):
+                new_val = ""
+            if new_val is not None and str(new_val).strip():
+                authors = self._resolve_typed_authors(str(new_val).strip())
+                authors_edited = True
+
+        def edit_year_prompt() -> None:
+            nonlocal year_str
+            try:
+                from shared_tools.ui.input_timeout import drain_stdin
+                drain_stdin(max_lines=3, timeout_per_line=0.05)
+                new_val = input(f"Year [{fmt(year_str)}]: ")
+            except (KeyboardInterrupt, EOFError):
+                new_val = ""
+            if new_val is not None:
+                new_val = str(new_val).strip()
+                year_str = new_val if new_val else year_str
+
+        def edit_title_prompt() -> None:
+            nonlocal title
+            try:
+                from shared_tools.ui.input_timeout import drain_stdin
+                drain_stdin(max_lines=3, timeout_per_line=0.05)
+                new_val = input(f"Title [{fmt(title)}]: ")
+            except (KeyboardInterrupt, EOFError):
+                new_val = ""
+            if new_val is not None:
+                new_val = str(new_val).strip()
+                title = new_val if new_val else title
+
+        def edit_journal_prompt() -> None:
+            nonlocal journal
+            try:
+                from shared_tools.ui.input_timeout import drain_stdin
+                drain_stdin(max_lines=3, timeout_per_line=0.05)
+                new_val = input(f"Journal [{fmt(journal)}]: ")
+            except (KeyboardInterrupt, EOFError):
+                new_val = ""
+            if new_val is not None:
+                new_val = str(new_val).strip()
+                journal = new_val if new_val else journal
+
+        def run_edit_submenu(initial_field: Optional[str] = None) -> None:
+            """Edit submenu. Uses blocking input (no timeout) once editing."""
+            nonlocal authors, authors_edited
+            if initial_field in ("1", "2", "3", "4"):
+                field_choice = initial_field
+            else:
+                field_choice = None
+
+            while True:
+                if field_choice is None:
+                    print(
+                        "\nEdit field: [1] Author(s)  [2] Year  [3] Title  [4] Journal  "
+                        "[Enter] Done  [z] Back"
+                    )
+                    print(
+                        "Tip: To change the year, choose 2, then enter the year at the next prompt."
+                    )
+                    try:
+                        from shared_tools.ui.input_timeout import drain_stdin
+                        drain_stdin(max_lines=3, timeout_per_line=0.05)
+                        field_choice = input("Your choice: ").strip()
+                    except (KeyboardInterrupt, EOFError):
+                        field_choice = ""
+
+                if not field_choice:
+                    break
+                if field_choice.lower() == "z":
+                    break
+
+                if field_choice == "1":
+                    edit_authors_prompt()
+                elif field_choice == "2":
+                    edit_year_prompt()
+                elif field_choice == "3":
+                    edit_title_prompt()
+                elif field_choice == "4":
+                    edit_journal_prompt()
+                elif (
+                    len(field_choice) > 1
+                    and field_choice.lower() not in ("e", "s")
+                    and not (field_choice.isdigit() and len(field_choice) == 4)
+                ):
+                    # Typed an author name instead of a menu key → treat as authors
+                    # (reject bare 4-digit years — those belong under field 2)
+                    authors_list = self._resolve_typed_authors(field_choice)
+                    if authors_list:
+                        authors = authors_list
+                        authors_edited = True
+                        print(f"✅ Authors set to: {fmt_authors(authors)}")
+                    else:
+                        print_unacceptable_input()
+                else:
+                    print_unacceptable_input()
+                field_choice = None  # next iteration shows menu again
 
         while True:
             print("\n" + "=" * 60)
@@ -3080,108 +3246,42 @@ class PaperProcessorDaemon:
             print(f"  Title:     {fmt(title)}")
             print(f"  Journal:   {fmt(journal)}")
             print()
-            print("[Enter] = Search with these  |  [e] = Edit  |  [s] = Skip online search  |  [z] = Back")
-            choice = self._input_with_timeout("Your choice: ", default="", clear_buffered=True)
-            if choice is None:
-                choice = ""
-            choice = (choice or "").strip().lower()
+            print(
+                "[Enter] = Search with these  |  [e]/[1-4] = Edit  |  "
+                "[s] = Skip online search  |  [z] = Back"
+            )
+            # Free-text may be an author name — use blocking input after drain
+            try:
+                from shared_tools.ui.input_timeout import drain_stdin
+                drain_stdin(max_lines=3, timeout_per_line=0.05)
+                choice_raw = input("Your choice: ")
+            except (KeyboardInterrupt, EOFError):
+                choice_raw = ""
+            choice = (choice_raw or "").strip()
+            choice_lower = choice.lower()
 
-            if choice == "z":
-                return (title, authors, year_str, journal, False, True)
-            if choice == "s":
-                return (title, authors, year_str, journal, True, False)
-            if choice != "e":
-                return (title, authors, year_str, journal, False, False)
-
-            # Edit sub-menu
-            while True:
-                print("\nEdit field: [1] Author(s)  [2] Year  [3] Title  [4] Journal  [Enter] Done  [z] Back")
-                print(
-                    "Tip: To change the year, choose 2, then enter the year at the next prompt."
-                )
-                field_choice = self._input_with_timeout("Your choice: ", default="", clear_buffered=True)
-                if field_choice is None:
-                    field_choice = ""
-                field_choice = (field_choice or "").strip()
-                if not field_choice:
-                    break
-                if field_choice.lower() == "z":
-                    break
-
-                if field_choice == "1":
-                    current = fmt_authors(authors)
-                    # Free-text entry: no timeouts (user may take time to type).
-                    try:
-                        from shared_tools.ui.input_timeout import drain_stdin
-                        drain_stdin(max_lines=3, timeout_per_line=0.05)
-                        new_val = input(f"Author(s) (comma-separated) [{current}]: ")
-                    except (KeyboardInterrupt, EOFError):
-                        new_val = ""
-                    if new_val is not None and str(new_val).strip():
-                        new_list = [a.strip() for a in new_val.split(",") if a.strip()]
-                        if new_list and self.author_validator:
-                            resolved = []
-                            for name in new_list:
-                                result = self.author_validator.validate_authors([name])
-                                known = result.get("known_authors", [])
-                                if len(known) == 1 and known[0].get("alternatives"):
-                                    alts = known[0]["alternatives"]
-                                    if alts:
-                                        print(f"\n  Zotero matches for \"{name}\":")
-                                        for i, alt in enumerate(alts[:10], 1):
-                                            print(f"    [{i}] {alt}")
-                                        print("  [0] Keep as entered")
-                                        pick = self._input_with_timeout("Your choice: ", default="0", clear_buffered=True)
-                                        if pick and pick.strip().isdigit():
-                                            idx = int(pick.strip())
-                                            if 1 <= idx <= len(alts):
-                                                resolved.append(alts[idx - 1])
-                                                continue
-                                if len(known) == 1:
-                                    resolved.append(known[0]["name"])
-                                else:
-                                    resolved.append(name)
-                            authors = resolved if resolved else new_list
-                        else:
-                            authors = new_list
-
-                elif field_choice == "2":
-                    # Free-text entry: no timeouts (user may take time to type).
-                    try:
-                        from shared_tools.ui.input_timeout import drain_stdin
-                        drain_stdin(max_lines=3, timeout_per_line=0.05)
-                        new_val = input(f"Year [{fmt(year_str)}]: ")
-                    except (KeyboardInterrupt, EOFError):
-                        new_val = ""
-                    if new_val is not None:
-                        new_val = str(new_val).strip()
-                        year_str = new_val if new_val else year_str
-
-                elif field_choice == "3":
-                    # Free-text entry: no timeouts (user may take time to type).
-                    try:
-                        from shared_tools.ui.input_timeout import drain_stdin
-                        drain_stdin(max_lines=3, timeout_per_line=0.05)
-                        new_val = input(f"Title [{fmt(title)}]: ")
-                    except (KeyboardInterrupt, EOFError):
-                        new_val = ""
-                    if new_val is not None:
-                        new_val = str(new_val).strip()
-                        title = new_val if new_val else title
-
-                elif field_choice == "4":
-                    # Free-text entry: no timeouts (user may take time to type).
-                    try:
-                        from shared_tools.ui.input_timeout import drain_stdin
-                        drain_stdin(max_lines=3, timeout_per_line=0.05)
-                        new_val = input(f"Journal [{fmt(journal)}]: ")
-                    except (KeyboardInterrupt, EOFError):
-                        new_val = ""
-                    if new_val is not None:
-                        new_val = str(new_val).strip()
-                        journal = new_val if new_val else journal
-                else:
-                    print_unacceptable_input()
+            if choice_lower == "z":
+                return (title, authors, year_str, journal, False, True, authors_edited)
+            if choice_lower == "s":
+                return (title, authors, year_str, journal, True, False, authors_edited)
+            if choice_lower == "" or choice_lower == "e":
+                if choice_lower == "e":
+                    run_edit_submenu()
+                    continue
+                return (title, authors, year_str, journal, False, False, authors_edited)
+            if choice in ("1", "2", "3", "4"):
+                run_edit_submenu(initial_field=choice)
+                continue
+            # Typed something else (e.g. an author name) → treat as author edit, then continue
+            # Reject bare 4-digit years here (use [2] or [e] then 2 for year).
+            if len(choice) > 1 and not (choice.isdigit() and len(choice) == 4):
+                authors_list = self._resolve_typed_authors(choice)
+                if authors_list:
+                    authors = authors_list
+                    authors_edited = True
+                    print(f"✅ Authors set to: {fmt_authors(authors)}")
+                    continue
+            print_unacceptable_input()
     
     def _search_online_after_manual(self, metadata: dict) -> dict:
         """Run online lookups using manually entered metadata (papers and books)."""
@@ -3764,7 +3864,9 @@ class PaperProcessorDaemon:
             print("  (first)  Use only first author")
             print("  (last)   Use only last author")
         
-        new_raw = input("New authors (comma-separated; Enter=keep, space or '-'=clear, 'first', or 'last'): ")
+        new_raw = input(
+            "New authors (; or 'and' separated; Enter=keep, space or '-'=clear, 'first', or 'last'): "
+        )
         if is_clear_field_input(new_raw):
             edited['authors'] = []
             print("✅ All authors deleted")
@@ -3784,7 +3886,8 @@ class PaperProcessorDaemon:
                 else:
                     print("⚠️  No authors to select from")
             else:
-                edited['authors'] = [a.strip() for a in new_value.split(',') if a.strip()]
+                edited['authors'] = self._resolve_typed_authors(new_value)
+                edited['_authors_user_edited'] = True
         elif online_metadata and online_metadata.get('authors') and not edited.get('authors'):
             edited['authors'] = online_metadata['authors']
             print(f"✅ Auto-filled from online: {', '.join(online_metadata['authors'])}")
@@ -5318,7 +5421,10 @@ class PaperProcessorDaemon:
                     
                     # Pre-search review: let user confirm, edit, or skip online search (journal articles etc.)
                     if doc_type not in ['book', 'book_chapter'] and not skip_metadata_search:
-                        title, authors, year_str, journal, skip_search, go_back = self.review_search_params(
+                        (
+                            title, authors, year_str, journal,
+                            skip_search, go_back, authors_edited,
+                        ) = self.review_search_params(
                             title, authors, year_str, journal
                         )
                         if go_back:
@@ -5332,6 +5438,8 @@ class PaperProcessorDaemon:
                             metadata['authors'] = authors
                             metadata['year'] = year_str
                             metadata['journal'] = journal
+                            if authors_edited:
+                                metadata['_authors_user_edited'] = True
                             result['metadata'] = metadata
                             year_int = None
                             if year_str and year_str.isdigit():
@@ -5617,10 +5725,14 @@ class PaperProcessorDaemon:
                     metadata['extraction_method'] = result.get('method')
                 
                 # Filter garbage authors (keeps only known authors when extraction is poor)
-                # For GROBID, also validates against document text to filter hallucinations
+                # For GROBID, also validates against document text to filter hallucinations.
+                # Skip when the user already edited authors in review_search_params.
                 identifiers = result.get('identifiers_found', {})
                 regex_authors_for_merge = identifiers.get('regex_authors', []) if isinstance(identifiers, dict) else []
-                metadata = self.filter_garbage_authors(metadata, pdf_path=pdf_to_use, regex_authors=regex_authors_for_merge)
+                if not metadata.get('_authors_user_edited'):
+                    metadata = self.filter_garbage_authors(
+                        metadata, pdf_path=pdf_to_use, regex_authors=regex_authors_for_merge
+                    )
 
                 # Check if we should skip year prompt (valid DOI + successful API lookup)
                 identifiers = result.get('identifiers_found', {})
@@ -10843,22 +10955,31 @@ if ($hwnd -ne [IntPtr]::Zero) {{
                 edit_choice = input(f"Enter number (1-{max_num}): ").strip()
                 if edit_choice in author_map:
                     old_name = author_map[edit_choice]
+                    print(
+                        "Tip: D. Fischer, DH Fischer, D.H. Fischer, "
+                        "[Fischer, David Hacket], David Hacket Fischer"
+                    )
                     new_name = input(f"Edit '{old_name}' to: ").strip()
                     if new_name:
                         edit_idx = int(edit_choice) - 1
-                        resolved = self._resolve_author_list_entries(new_name)
-                        # Replace the edited slot, then drop duplicates among siblings
+                        # Allow multi-author paste; replace slot with first, append rest
+                        typed = parse_author_list(new_name) or [new_name]
                         others = author_info[:edit_idx] + author_info[edit_idx + 1:]
                         author_info = others
-                        added = self._extend_author_info_deduped(author_info, resolved)
+                        added_all = []
+                        for typed_name in typed:
+                            resolved = self._resolve_author_list_entries(typed_name)
+                            added_all.extend(
+                                self._extend_author_info_deduped(author_info, resolved)
+                            )
                         authors = [info['name'] for info in author_info]
-                        if not added:
+                        if not added_all:
                             print(f"⚠️  '{new_name}' already on the list (no change)")
-                        elif len(added) == 1:
-                            print(f"✅ Updated: {old_name} → {added[0]['name']}")
+                        elif len(added_all) == 1:
+                            print(f"✅ Updated: {old_name} → {added_all[0]['name']}")
                         else:
-                            names = ', '.join(r['name'] for r in added)
-                            print(f"✅ Updated: {old_name} → {len(added)} matches: {names}")
+                            names = ', '.join(r['name'] for r in added_all)
+                            print(f"✅ Updated: {old_name} → {len(added_all)} matches: {names}")
                     else:
                         print("⚠️  No change made")
                 else:
@@ -10867,18 +10988,27 @@ if ($hwnd -ne [IntPtr]::Zero) {{
                 continue
             elif selection_lower == 'n':
                 # Add new author
+                print(
+                    "Tip: D. Fischer, DH Fischer, D.H. Fischer, "
+                    "[Fischer, David Hacket], David Hacket Fischer"
+                )
                 new_author = input("\nEnter new author name: ").strip()
                 if new_author:
-                    resolved = self._resolve_author_list_entries(new_author)
-                    added = self._extend_author_info_deduped(author_info, resolved)
+                    typed = parse_author_list(new_author) or [new_author]
+                    added_all = []
+                    for typed_name in typed:
+                        resolved = self._resolve_author_list_entries(typed_name)
+                        added_all.extend(
+                            self._extend_author_info_deduped(author_info, resolved)
+                        )
                     authors = [info['name'] for info in author_info]
-                    if not added:
-                        print(f"⚠️  Already on the list: {resolved[0]['name'] if resolved else new_author}")
-                    elif len(added) == 1:
-                        print(f"✅ Added: {added[0]['name']}")
+                    if not added_all:
+                        print(f"⚠️  Already on the list: {typed[0]}")
+                    elif len(added_all) == 1:
+                        print(f"✅ Added: {added_all[0]['name']}")
                     else:
-                        names = ', '.join(r['name'] for r in added)
-                        print(f"✅ Added {len(added)} matches: {names}")
+                        names = ', '.join(r['name'] for r in added_all)
+                        print(f"✅ Added {len(added_all)} matches: {names}")
                 else:
                     print("⚠️  No author name entered")
                 print()  # Blank line before showing list again
@@ -11176,11 +11306,22 @@ if ($hwnd -ne [IntPtr]::Zero) {{
                 # Use semicolons to separate author names (since names may contain commas)
                 print(f"\nCurrent authors: {'; '.join(current_authors)}")
                 print(Colors.colorize(
-                    "Enter authors (one per line; empty line=keep current, space or '-' alone=clear all):",
+                    "Enter authors (one per line; empty line=keep current, space or '-' alone=clear all).",
+                    ColorScheme.ACTION
+                ))
+                print(Colors.colorize(
+                    "Forms: D. Fischer, DH Fischer, D.H. Fischer, [Fischer, David Hacket], David Hacket Fischer",
                     ColorScheme.ACTION
                 ))
             else:
-                print(Colors.colorize("\nEnter authors (one per line, empty line to finish):", ColorScheme.ACTION))
+                print(Colors.colorize(
+                    "\nEnter authors (one per line, empty line to finish):",
+                    ColorScheme.ACTION
+                ))
+                print(Colors.colorize(
+                    "Forms: D. Fischer, DH Fischer, D.H. Fischer, [Fischer, David Hacket], David Hacket Fischer",
+                    ColorScheme.ACTION
+                ))
             authors = []
             while True:
                 try:
@@ -11195,12 +11336,17 @@ if ($hwnd -ne [IntPtr]::Zero) {{
                     author = author_raw.strip()
                     if not author:
                         break
-                    authors.append(author)
+                    parsed_list = parse_author_list(author) or [author]
+                    for p in parsed_list:
+                        entries = self._resolve_author_list_entries(p)
+                        for entry in entries:
+                            authors.append(entry.get('name') or p)
                 except (KeyboardInterrupt, EOFError):
                     print("\n❌ Cancelled")
                     return None
             if authors:
                 enhanced_metadata['authors'] = authors
+                enhanced_metadata['_authors_user_edited'] = True
             # If user skipped and no current authors, leave empty
         except (KeyboardInterrupt, EOFError):
             print("\n❌ Cancelled")

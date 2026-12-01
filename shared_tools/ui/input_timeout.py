@@ -14,6 +14,7 @@ On Windows:
 
 from __future__ import annotations
 
+import io
 import sys
 import time
 from typing import Optional
@@ -52,10 +53,16 @@ def drain_stdin(max_lines: int = 5, timeout_per_line: float = 0.05) -> int:
     """Public API: drain any pending input from stdin, best-effort.
 
     Returns the number of characters/lines drained (approximate).
+    Safe under pytest capture (pseudofile stdin has no fileno).
     """
-    if sys.platform == "win32":
-        return _drain_stdin_windows(max_chars=max_lines * 256, timeout_seconds=timeout_per_line * max_lines)
-    return _drain_stdin_unix(max_lines=max_lines, timeout_per_line=timeout_per_line)
+    try:
+        if sys.platform == "win32":
+            return _drain_stdin_windows(
+                max_chars=max_lines * 256, timeout_seconds=timeout_per_line * max_lines
+            )
+        return _drain_stdin_unix(max_lines=max_lines, timeout_per_line=timeout_per_line)
+    except (OSError, ValueError, io.UnsupportedOperation):
+        return 0
 
 
 def _read_line_with_timeout_unix(
