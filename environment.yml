@@ -21,6 +21,7 @@ dependencies:
   - pdfplumber  # PDF text extraction
   - pymupdf  # PDF manipulation and rotation
   - pytest  # Testing framework
+  - pytest-timeout  # Per-test time limit (pytest.ini), stops looping tests
   - mkl  # Intel Math Kernel Library
   - mkl-service
   - intel-openmp  # Intel OpenMP
