@@ -31,6 +31,8 @@ For detailed development status, technical architecture, and upcoming features, 
 
 4. **Stop when done:** Press Ctrl+C in the terminal
 
+On Windows, the daemon starts its own SumatraPDF window beside the terminal (left) once; later papers reuse that window without stealing focus. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for details and the optional `[PDF_VIEWER] sumatra_exe` setting.
+
 **Setup for Epson Scanner:**
 1. **Before scanning**: Run `scripts/start_scanner_daemon_restart.vbs` to start/restart the daemon
 2. In Epson Capture Pro, set Send → Destination → **Do Nothing** (no Application). Save the PDF to the watch folder only; the running daemon picks it up via the folder watcher
@@ -186,6 +188,7 @@ Configuration: [`config.conf [ENRICHMENT]`](docs/CONFIGURATION.md#enrichment) co
 ### PDF Splitting Notes
 - Two-up splits use content-based gutter detection with an outer-edge fallback for skewed scans
 - Splits preserve original PDF compression by clipping pages instead of rasterizing
+- Mixed orientation: only landscape pages are split; portrait pages (covers, chapter starts) are copied through unchanged
 
 ### Current Status
 ✅ **Paper processing is fully implemented and working!** The interactive daemon provides a complete workflow for processing scanned academic papers with enhanced Zotero integration.
@@ -204,6 +207,25 @@ python scripts/process_scanned_papers.py /path/to/paper.pdf --ollama
 Notes:
 - First-page text extraction uses PyPDF2 if installed; otherwise it returns an empty string.
 - Identifier extraction uses a lightweight heuristic today and will be replaced by Ollama-based extraction in Phase 4.
+
+## Helper Scripts
+
+### Searchable text layer (`add_text_layer.py`)
+
+Use this for image-only or mixed PDFs that need a searchable Tesseract layer. Original page images stay; the default output is a sibling `{stem}_ocr.pdf` (never overwrites the source).
+
+```bash
+# conda research-tools / research-tools-win, or .venv-win with ocrmypdf, tesseract, and gs on PATH
+python scripts/add_text_layer.py INPUT.pdf
+python scripts/add_text_layer.py INPUT.pdf --pages 1-3 --txt
+python scripts/add_text_layer.py INPUT.pdf --redo-ocr
+python scripts/add_text_layer.py INPUT.pdf --force-ocr
+python scripts/add_text_layer.py INPUT.pdf --clean   # unpaper; WSL research-tools if win-64 lacks it
+```
+
+Existing text: default `--skip-text` (OCR pages with no layer). `--redo-ocr` replaces OCR-looking text and cannot be combined with `--deskew` or `--clean` (ocrmypdf limitation); the CLI omits deskew for `--redo-ocr` unless you pass `--deskew`, which then errors. Use `--force-ocr` if you need deskew (it rasterizes every page). `--clean` is off by default (unpaper can help noisy photocopies and can also damage thin strokes); if you pass it and `unpaper` is missing, the command fails with a WSL/apt or conda hint.
+
+Prefer whichever env already has `ocrmypdf`, `tesseract`, and `gs`. The wrapper sets `TESSDATA_PREFIX` from conda `share/tessdata` when that env var is missing (PowerShell often does not inherit conda-forge's `env_vars.d` JSON) and copies `configs/` from `Library/share/tessdata` when conda splits those trees. If `ocrmypdf` fails on import with `cannot import name '_ASCII_CHAR_INFO' from 'charset_normalizer.md'`, leftover pip `.pyd` files are shadowing conda's `charset-normalizer`: `pip uninstall charset-normalizer`, delete `md*.pyd` under site-packages, then `conda install -c conda-forge --force-reinstall charset-normalizer`. Do not use `ocr_pdf.py` for this job (it auto-rotates and silently falls back). `create_searchable_pdf.py` re-rasterizes pages.
 
 ## JSTOR Metadata Extraction (requires session cookies)
 
@@ -344,6 +366,19 @@ This project follows the coding standards defined in `programming_preferences.md
 - Write robust, clear, and maintainable code
 - Follow industry best practices for security and testing
 
+## Library maintenance
+
+One-off (and safely re-runnable) Zotero cleanup scripts:
+
+- **Author name order** — fix old-import one-field names like `Brendon Swedlow` into `Swedlow, Brendon`. Scan → confirm → backup → Web API apply; second run is a no-op when the library is clean.
+
+```bash
+python scripts/fix_zotero_author_name_order.py          # scan only
+python scripts/fix_zotero_author_name_order.py --review # approve, then optional apply
+```
+
+Full guide: [docs/fix_zotero_author_name_order.md](docs/fix_zotero_author_name_order.md)
+
 ## Documentation
 
 - **[Implementation Plan](implementation-plan.md)** - Detailed technical roadmap and development phases
@@ -352,6 +387,7 @@ This project follows the coding standards defined in `programming_preferences.md
 - **[GPU Optimization](gpu-optimization-suggestions.md)** - Performance optimization options
 - **[GROBID Setup](GROBID_SETUP.md)** - GROBID integration and configuration guide
 - **[Path Utilities](scripts/PATH_UTILS_README.md)** - WSL/Windows path handling utilities documentation
+- **[Fix Zotero author name order](docs/fix_zotero_author_name_order.md)** - One-field → Last, First cleanup with backup/revert
 
 ## License
 
