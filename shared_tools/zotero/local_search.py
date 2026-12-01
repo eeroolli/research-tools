@@ -18,6 +18,11 @@ import configparser
 from shared_tools.config.io import read_config_file, read_config_files
 from shared_tools.utils.isbn_matcher import ISBNMatcher
 from shared_tools.utils.author_name_splitter import as_name_str
+from shared_tools.utils.author_name import (
+    MATCH_NONE,
+    authors_compatible,
+    parse_author_name,
+)
 
 
 class ZoteroLocalSearch:
@@ -1033,7 +1038,8 @@ class ZoteroLocalSearch:
         """Search local Zotero database by author name.
         
         Args:
-            author_name: Author's last name or full name
+            author_name: Author's last name or full name (initials OK:
+                D. Fischer, DH Fischer, D.H. Fischer, [Fischer, David Hacket])
             limit: Maximum number of results
             
         Returns:
@@ -1043,8 +1049,13 @@ class ZoteroLocalSearch:
             if not self.db_connection:
                 self.connect()
             cursor = self.db_connection.cursor()
+
+            parsed = parse_author_name(author_name or "")
+            surname = parsed.last_name or (author_name or "").strip()
+            if not surname:
+                return []
             
-            # Search in creators table
+            # Search by clean surname (not the full "D.H. Fischer" string)
             query = """
             SELECT DISTINCT i.itemID, i.key, 
                    COALESCE(fv_title.value, '') as title,
@@ -1060,17 +1071,19 @@ class ZoteroLocalSearch:
             LEFT JOIN itemData id_date ON i.itemID = id_date.itemID 
                 AND id_date.fieldID = (SELECT fieldID FROM fields WHERE fieldName = 'date')
             LEFT JOIN itemDataValues fv_date ON id_date.valueID = fv_date.valueID
-            WHERE (c.lastName LIKE ? OR c.firstName LIKE ?)
+            WHERE c.lastName LIKE ?
             AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
             ORDER BY fv_date.value DESC
             LIMIT ?
             """
             
-            search_pattern = f"%{author_name}%"
+            # Fetch extra rows when given names present so we can filter/rank
+            fetch_limit = limit * 5 if parsed.has_given else limit
+            search_pattern = f"%{surname}%"
             if not self._execute_with_lock_retry(
                 cursor,
                 query,
-                (search_pattern, search_pattern, limit),
+                (search_pattern, fetch_limit),
                 operation_name="author search",
             ):
                 return None
@@ -1096,10 +1109,20 @@ class ZoteroLocalSearch:
                 # Check for attachments
                 item['hasAttachment'] = self._has_attachment(item['itemID'])
                 self._attach_bibliographic_fields(item, item['itemID'])
+                item['given_match'] = self._best_given_match(item['creators'], author_name)
                 
                 results.append(item)
+
+            # Prefer given-name compatible hits when query includes given names/initials
+            if parsed.has_given:
+                compatible = [r for r in results if r.get('given_match') != MATCH_NONE]
+                if compatible:
+                    results = compatible
+                results.sort(
+                    key=lambda r: 0 if r.get('given_match') not in (None, MATCH_NONE) else 1
+                )
             
-            return results
+            return results[:limit]
             
         except sqlite3.OperationalError as e:
             # Distinguish DB-locked state from true "no matches".
@@ -1111,6 +1134,21 @@ class ZoteroLocalSearch:
         except Exception as e:
             self.logger.error(f"Error searching by author: {e}")
             return []
+
+    def _best_given_match(self, creators: list, query_name: str) -> str:
+        """Best given-name compatibility of query vs item creators."""
+        best = MATCH_NONE
+        order = ["exact", "initial", "prefix", "fuzzy", "none"]
+        for creator in creators or []:
+            if creator.get('creatorType') and creator.get('creatorType') != 'author':
+                continue
+            last = as_name_str(creator.get('lastName'))
+            first = as_name_str(creator.get('firstName'))
+            cand = f"{first} {last}".strip() if first else last
+            strength = authors_compatible(query_name, cand)
+            if order.index(strength) < order.index(best):
+                best = strength
+        return best
     
     def search_by_authors_ordered(
         self,
@@ -1142,12 +1180,14 @@ class ZoteroLocalSearch:
                 self.connect()
             cursor = self.db_connection.cursor()
             
-            # Build query to find items with any of these authors
-            author_patterns = [f"%{name}%" for name in author_names]
-            placeholders = " OR ".join(["(c.lastName LIKE ? OR c.firstName LIKE ?)" for _ in author_names])
-            params = []
-            for pattern in author_patterns:
-                params.extend([pattern, pattern])
+            # Build query to find items with any of these authors (by surname)
+            surnames = []
+            for name in author_names:
+                parsed = parse_author_name(name)
+                surnames.append(parsed.last_name or name)
+            author_patterns = [f"%{s}%" for s in surnames]
+            placeholders = " OR ".join(["(c.lastName LIKE ?)" for _ in surnames])
+            params = list(author_patterns)
             
             # Add year filter if provided
             year_filter = ""
@@ -1353,6 +1393,7 @@ class ZoteroLocalSearch:
         Args:
             creators: List of creator dicts from Zotero
             search_names: List of author names we're searching for
+                (full names or surnames; initials supported)
             
         Returns:
             Score (higher is better):
@@ -1368,41 +1409,48 @@ class ZoteroLocalSearch:
         item_authors = []
         for creator in creators:
             if creator.get('creatorType') == 'author':
-                last = as_name_str(creator.get('lastName')).lower()
-                first = as_name_str(creator.get('firstName')).lower()
-                item_authors.append(f"{first} {last}".strip())
+                last = as_name_str(creator.get('lastName'))
+                first = as_name_str(creator.get('firstName'))
+                item_authors.append(f"{first} {last}".strip() if first else last)
         
         if not item_authors:
             return 0
         
-        # Check for exact order match
-        search_lower = [name.lower() for name in search_names]
         matched_positions = []
+        given_bonus = 0
         
-        for i, search_name in enumerate(search_lower):
+        for i, search_name in enumerate(search_names):
+            query = parse_author_name(search_name)
+            query_last = (query.last_name or search_name).casefold()
             for j, item_author in enumerate(item_authors):
-                if search_name in item_author or item_author in search_name:
+                cand = parse_author_name(item_author)
+                cand_last = (cand.last_name or item_author).casefold()
+                # Surname match (substring kept for short queries)
+                if query_last == cand_last or query_last in cand_last or cand_last in query_last:
+                    strength = authors_compatible(search_name, item_author)
+                    if query.has_given and strength == MATCH_NONE:
+                        continue  # wrong given name for this surname
                     matched_positions.append((i, j))
+                    if strength in ("exact", "initial", "prefix", "fuzzy"):
+                        given_bonus += 5
                     break
         
         if not matched_positions:
             return 0
         
-        # Check if positions are in order
-        search_positions = [m[0] for m in matched_positions]
         item_positions = [m[1] for m in matched_positions]
         
         # Perfect match: all authors in exact order
         if len(matched_positions) == len(search_names):
             if item_positions == sorted(item_positions):
-                return 100
+                return min(100, 100 + given_bonus) if given_bonus else 100
         
         # Good match: some authors in order
         if item_positions == sorted(item_positions):
-            return 50 + (len(matched_positions) * 10)
+            return min(99, 50 + (len(matched_positions) * 10) + given_bonus)
         
         # Partial match: authors present but wrong order
-        return 10 + (len(matched_positions) * 5)
+        return min(49, 10 + (len(matched_positions) * 5) + given_bonus)
     
     def _get_item_creators(self, cursor, item_id: int) -> list:
         """Get creators for an item."""

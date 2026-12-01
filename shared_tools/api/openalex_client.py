@@ -112,35 +112,23 @@ class OpenAlexClient:
                 filters.append(f'primary_location.source.display_name.search:"{clean_journal}"')
             
             if authors and len(authors) > 0:
-                # Use first author for filtering
+                # Use first author for filtering (initials / Last, First / brackets OK)
                 author_name = authors[0]
-                if author_name and author_name.strip():
-                    # Remove suffixes like "Jr." and split
-                    author_name = author_name.replace(', Jr.', '').replace(' Jr.', '').strip()
-                    if ',' in author_name:
-                        parts = author_name.split(',')
-                        if len(parts) >= 2:
-                            lastname = parts[0].strip()
-                            firstname = parts[1].strip().split()[0] if parts[1].strip() else ''
-                            if lastname:
-                                # Escape quotes
-                                lastname = lastname.replace('"', '\\"')
-                                firstname = firstname.replace('"', '\\"') if firstname else ''
-                                if firstname:
-                                    author_filter = f'author.display_name.search:"{lastname}, {firstname}"'
-                                else:
-                                    author_filter = f'author.display_name.search:"{lastname}"'
-                                filters.append(author_filter)
-                    else:
-                        # Try to extract last name
-                        parts = author_name.split()
-                        if len(parts) > 0:
-                            lastname = parts[-1].strip()
-                            if lastname:
-                                # Escape quotes
-                                lastname = lastname.replace('"', '\\"')
-                                author_filter = f'author.display_name.search:"{lastname}"'
-                                filters.append(author_filter)
+                if author_name and str(author_name).strip():
+                    from shared_tools.utils.author_name import parse_author_name
+                    parsed = parse_author_name(str(author_name))
+                    lastname = (parsed.last_name or "").replace('"', '\\"')
+                    # Prefer first given token for OpenAlex (initial or full)
+                    firstname = ""
+                    if parsed.given_tokens:
+                        tok, is_init = parsed.given_tokens[0]
+                        firstname = (f"{tok.upper()}." if is_init else tok).replace('"', '\\"')
+                    if lastname:
+                        if firstname:
+                            author_filter = f'author.display_name.search:"{lastname}, {firstname}"'
+                        else:
+                            author_filter = f'author.display_name.search:"{lastname}"'
+                        filters.append(author_filter)
             
             if not filters:
                 # No valid filters - return empty

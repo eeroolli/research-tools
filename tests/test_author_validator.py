@@ -173,3 +173,67 @@ def test_resolve_list_entries_matching_given_name():
         assert entries[0]["name"] == "Ronald Fischer"
         assert entries[0]["recognized"] is True
         assert entries[0]["paper_count"] == 4
+
+
+def _hackett_fischer_validator():
+    return _mock_validator([
+        {
+            "name": "David Hackett Fischer",
+            "last_name": "Fischer",
+            "first_name": "David Hackett",
+            "paper_count": 2,
+        },
+        {
+            "name": "Ronald Fischer",
+            "last_name": "Fischer",
+            "first_name": "Ronald",
+            "paper_count": 4,
+        },
+        {
+            "name": "Wladimir Fischer",
+            "last_name": "Fischer",
+            "first_name": "Wladimir",
+            "paper_count": 1,
+        },
+        {
+            "name": "Robert J David",
+            "last_name": "David",
+            "first_name": "Robert J",
+            "paper_count": 3,
+        },
+    ])
+
+
+def test_resolve_initials_and_forms_to_david_hackett_fischer():
+    """All five name forms resolve to David Hackett Fischer when present."""
+    validator = _hackett_fischer_validator()
+    forms = [
+        "D. Fischer",
+        "DH Fischer",
+        "D.H. Fischer",
+        "[Fischer, David Hacket]",
+        "David Hacket Fischer",
+        "David Hackett Fischer",
+    ]
+    for typed in forms:
+        entries = validator.resolve_list_entries(typed)
+        assert len(entries) == 1, typed
+        assert entries[0]["recognized"] is True, typed
+        assert entries[0]["recognized_as"] == "David Hackett Fischer", typed
+
+
+def test_validate_authors_rejects_wrong_given_names():
+    """OCR garbage like 'David, In' / 'Fischer, Hackett' is not a confirmed Zotero hit."""
+    validator = _hackett_fischer_validator()
+    result = validator.validate_authors(["David, In", "Fischer, Hackett"])
+    assert result["known_authors"] == []
+    unknown_names = {u["name"] for u in result["unknown_authors"]}
+    assert "David, In" in unknown_names
+    assert "Fischer, Hackett" in unknown_names
+
+
+def test_validate_authors_initials_match():
+    validator = _hackett_fischer_validator()
+    result = validator.validate_authors(["D. Fischer", "DH Fischer"])
+    assert len(result["known_authors"]) == 2
+    assert all(a["name"] == "David Hackett Fischer" for a in result["known_authors"])
