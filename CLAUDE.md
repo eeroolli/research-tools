@@ -17,5 +17,5 @@ For several steps in one call: `eval "$(conda shell.bash hook)" && conda activat
 ## Tests
 
 - `pytest.ini` limits each test to 120 s (pytest-timeout) and collects only `tests/` (not `archive/`).
-- Daemon tests build a real `PaperProcessorDaemon` and need P: mounted (`publications_dir`); without it they stop at a stdin prompt.
+- `tests/conftest.py` points `publications_dir` at an empty temp folder for every test, so the tests do not need P:.
 - Some tests call the real Ollama on p1 (`test_filename_length.py`, about 4 min). Never run two full suites in parallel: that froze BlackTower on 2026-12-01.
