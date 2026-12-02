@@ -391,7 +391,9 @@ Full guide: [docs/fix_zotero_author_name_order.md](docs/fix_zotero_author_name_o
 
 ## License
 
-[Add your license information here]
+MIT, see [LICENSE](LICENSE).
+
+Note: several scripts use [PyMuPDF](https://pymupdf.readthedocs.io/), which is licensed under AGPL-3.0. If you distribute a program that combines this code with PyMuPDF, the AGPL terms apply to that combined program.
 
 ## Support
 
