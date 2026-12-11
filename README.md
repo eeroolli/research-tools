@@ -53,9 +53,16 @@ More: [SCANNER_SETUP.md](SCANNER_SETUP.md).
 
 1. **Preprocessing**, before any metadata extraction, so GROBID and DOI lookup read the corrected first page:
    - document separator check
-   - two-up split with content-based gutter detection (outer-edge fallback for skewed scans); only landscape
-     pages are split, and pages are clipped, not rasterized, so compression is kept
-   - optional page trim and dark-border removal, with a PDF preview menu
+   - two-up split, decided in this order:
+     1. `_double` in the file name: always split (fast 50/50).
+     2. No `_double`, but page 1 looks like a two-page spread: also split (fast 50/50).
+     3. Otherwise: no split.
+
+     Only landscape pages are split, and pages are clipped, not rasterized, so compression is kept. Details:
+     [SCANNER_SETUP.md](SCANNER_SETUP.md#two-up-_double-scans-and-automatic-splitting)
+   - optional page trim, then a PDF preview menu where you can switch to content-based gutter detection
+     (outer-edge fallback for skewed scans), add dark-border removal, change the split or trim, or separate
+     the PDF into several papers
 2. **Metadata extraction**: GROBID on the first two pages (avoids authors from the reference list), document type
    detection, keywords, publisher, volume, issue, pages, language, conference info. Ollama is used when GROBID
    is unavailable.

@@ -316,18 +316,30 @@ You can create similar profiles for other languages (Norwegian, German, etc.):
 
 ## Two-up (`_double`) scans and automatic splitting
 
-Scans whose filenames contain `_double` (for example `EN_20260312-130734_001_double.pdf`)
-are treated as two-up pages and are split automatically during the PDF preprocessing step:
+You decide at the scanner whether a scan is split: the landscape profile ends the filename
+with `_double` (for example `EN_20260312-130734_001_double.pdf`; a counter such as
+`_double_2.pdf` also works). The daemon decides in this order:
+
+1. `_double` in the file name: always split (fast 50/50).
+2. No `_double`, but page 1 looks like a two-page spread: also split (fast 50/50).
+3. Otherwise: no split.
+
+Only landscape pages are cut; portrait pages in the same PDF are kept as they are.
 
 - **When it happens**
   - At the **start** of processing a scan (after any document-separator check, **before** metadata extraction / GROBID / online search), the daemon runs a **PDF PREPROCESSING** phase.
-  - If the original filename contains `_double`, preprocessing will **always attempt to split** the scan into single pages using a fast **50/50 geometric** split without border removal. From **PDF PREVIEW**, choose **Improve border detection and split** when the pages need a content-aware split.
+  - The first pass uses the fast 50/50 geometric split without border removal. From **PDF PREVIEW**, choose **Improve border detection and split** when the pages need a content-aware split.
 - **What you see in the terminal**
   - A `PDF PREPROCESSING` header appears near the beginning of processing (before GREP/GROBID).
   - For `_double` scans you should see:
-    - `Auto-splitting due to '_double' in filename...`
+    - `Auto-splitting due to '_double' filename...`
   - In the preprocessing preview menu, the `Current preprocessing` section shows:
     - `Split: ✓ Applied (50/50 geometric)` after the initial pass, or `Split: ✓ Applied (gutter detection)` after using **Improve border detection and split**.
+- **When you adjust preprocessing from PDF PREVIEW**
+  - Each change reruns the complete preprocessing from the original scan (border removal, split, trim), not from the already split or trimmed preview. This prevents repeated splitting or cumulative trimming.
+  - The same rule applies in the second PDF PREVIEW, after PROPOSED ACTIONS.
+  - A manual split is entered as the left-page percentage from `30` to `70` (for example, `52` means `52/48`).
+  - Adding or dropping trimming, or dropping border removal, keeps an active manual split ratio.
 - **How it is logged**
   - The CSV log at `data/logs/scanned_papers_log.csv` contains a `split` column:
     - `"yes"`  – split was attempted and succeeded.
