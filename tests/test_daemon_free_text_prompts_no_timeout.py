@@ -79,26 +79,25 @@ def test_review_search_params_free_text_does_not_use_timeout_input(
     """Free-text editing must not route through _input_with_timeout()."""
 
     def _guarded_timeout(prompt: str, *args, **kwargs):
-        if prompt.startswith("Author(s) (comma-separated)") or prompt.startswith("Year [") or prompt.startswith("Title [") or prompt.startswith("Journal ["):
-            raise AssertionError(f"Free-text prompt unexpectedly used _input_with_timeout: {prompt}")
-        # Menu navigation inputs: enter edit, choose field 2, done, accept search.
-        return next(menu_answers)
+        raise AssertionError(f"Unexpected _input_with_timeout: {prompt}")
 
-    menu_answers = iter(["e", "2", "", ""])
     monkeypatch.setattr(daemon, "_input_with_timeout", _guarded_timeout)
 
-    # Free-text typed entry for year prompt.
-    input_answers = iter(["2004"])
-    monkeypatch.setattr(builtins, "input", lambda *_args, **_kwargs: next(input_answers))
+    # Outer e; field 2; year 2004; Done; Enter=search — all via blocking input()
+    answers = iter(["e", "2", "2004", "", ""])
+    monkeypatch.setattr(builtins, "input", lambda *_args, **_kwargs: next(answers))
 
-    title, authors, year_str, journal, skip_search, go_back = daemon.review_search_params(
-        "Some Title",
-        ["Alice Author"],
-        "1954",
-        None,
+    title, authors, year_str, journal, skip_search, go_back, authors_edited = (
+        daemon.review_search_params(
+            "Some Title",
+            ["Alice Author"],
+            "1954",
+            None,
+        )
     )
 
     assert year_str == "2004"
     assert skip_search is False
     assert go_back is False
+    assert authors_edited is False
 

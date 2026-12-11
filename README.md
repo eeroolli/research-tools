@@ -1,362 +1,214 @@
 # Research-Tools
 
-A comprehensive system for processing academic papers and books with ISBN extraction, metadata lookup, and Zotero integration.
+Tools for getting academic papers and books into Zotero:
 
-## Current Status
+- **Paper processing**: a daemon watches the scanner folder, cleans up each scanned PDF, extracts metadata
+  (GROBID, online APIs, Ollama fallback), lets you review it, and attaches the PDF to a new or existing Zotero item.
+- **Book processing**: finds ISBNs in photos of books, looks up metadata, and adds the books to Zotero.
 
-**✅ Book Processing**: Fully functional with advanced OCR capabilities  
-**✅ Paper Processing**: Complete interactive daemon with 3-step UX workflow  
-**✅ Zotero Integration**: Enhanced workflow for attaching PDFs to existing items  
-**🤖 AI Integration**: Ollama fallback configured for paper processing
+Roadmap and development status: [implementation-plan.md](implementation-plan.md).
 
-For detailed development status, technical architecture, and upcoming features, see the [Implementation Plan](implementation-plan.md).
+## Requirements
 
-## 🚀 Quick Start: Process Scanned Papers
-
-**Want to scan and process academic papers?**
-
-1. **Start the daemon:**
-   - **Windows**: Double-click `scripts/start_scanner_daemon_restart.vbs` (recommended before scanning session)
-   - **Linux/WSL**: `python scripts/paper_processor_daemon.py`
-
-2. **Scan your papers** to the configured scanner folder (see `config.conf: scanner_papers_dir`)
-   - Use any scanner that saves PDFs
-   - Or drag-drop PDFs manually to the folder
-
-3. **Review each paper** in the interactive menu:
-   - Approve extracted metadata
-   - Edit if needed
-   - Search local Zotero database
-   - Skip non-academic documents
-
-4. **Stop when done:** Press Ctrl+C in the terminal
-
-**Setup for Epson Scanner:**
-1. **Before scanning**: Run `scripts/start_scanner_daemon_restart.vbs` to start/restart the daemon
-2. In Epson Capture Pro, set Send → Destination → **Do Nothing** (no Application). Save the PDF to the watch folder only; the running daemon picks it up via the folder watcher
-3. **Stop when done**: Press Ctrl+C in the daemon terminal
-
-**Optimal Epson Scanner Settings for OCR Quality:**
-- **Text Enhancement**: OFF (better OCR results when disabled)
-- **Portrait Mode**: 400 dpi (single-page scans)
-- **Landscape Mode**: 600 dpi (two-up scans that will be split later)
-- **Note**: GPU acceleration is not currently used for scanner OCR processing     
-
-**Startup Time:**
-- **First scan of day**: ~60 seconds (GROBID startup + Python imports)
-- **Subsequent scans**: ~5 seconds (Grobid already running)
-
-**Features:**
-- ✅ **GROBID Integration** - Advanced academic paper metadata extraction
-- ✅ **Remote GROBID Support** - Use GROBID running on another machine (distributed processing)
-- ✅ **Smart Author Extraction** - Processes only first 2 pages to avoid citation pollution
-- ✅ **Document Type Detection** - Automatically identifies journal articles, books, conferences, etc.
-- ✅ **Enhanced Metadata** - Extracts keywords, publisher, volume, issue, pages, language
-- ✅ **Daemon Locking** - Prevents multiple daemon instances (local and remote checking)
-- ✅ Interactive review and approval with 3-step workflow
-- ✅ Local Zotero database search with enhanced UX
-- ✅ Safer author recognition in UI (weak name-token matches are shown as unconfirmed suggestions)
-- ✅ Metadata fallback search when author-only lookup fails (DOI/URL/title/year), improving recall for older items without DOI
-- ✅ Deterministic create-item dispatch (prevents silent skip to next scan when user chooses create)
-- ✅ Metadata comparison and field-by-field merging
-- ✅ **Online enrichment (auto)** - When you pick an existing Zotero item, the daemon auto-runs online search and shows an Enrichment Review page (auto-accept applies fill-only updates by default; manual-review supports explicit choices)
-- ✅ Duplicate detection and conflict resolution
-- ✅ Smart filename generation
-- ✅ Manual processing option for ambiguous cases
-
-[Detailed scanner setup →](SCANNER_SETUP.md)
-
-## GitHub SSH Setup (optional)
-
-Global GitHub SSH setup is managed centrally in the `Ackerstr` repo, not in `research-tools`.
-
-Use the scripts in `Ackerstr/scripts`:
-
-- Windows: `pwsh -ExecutionPolicy Bypass -File .\scripts\setup-git-ssh.ps1`
-- WSL: `bash ./scripts/setup-git-ssh-wsl.sh`
-
----
-
-## Overview
-
-Research-Tools provides two main workflows:
-
-- **Book Processing** - Extract ISBNs from photos and add to Zotero with rich metadata
-- **Paper Processing** - Scan academic papers and integrate with Zotero with interactive workflow
-
-## Quick Start
+- Conda env `research-tools` from [`environment.yml`](environment.yml) (WSL/Linux). A Windows env is only needed
+  for some helper scripts (see below).
+- [GROBID](GROBID_SETUP.md) for paper metadata. It can run on another machine (`[GROBID]` in `config.conf`).
+- [Ollama](docs/ollama-network-sharing.md) as fallback for metadata extraction. It can also run on another
+  machine (`[OLLAMA]`).
+- Zotero: Web API key for writing, and the local `zotero.sqlite` for read-only search (`[PATHS] zotero_db_path`).
 
 ```bash
-# Activate conda environment
+conda env create -f environment.yml
 conda activate research-tools
-
-# Process books
-python scripts/find_isbn_from_photos.py
-python scripts/add_or_remove_books_zotero.py
-
-# Process papers (see Quick Start section above for interactive daemon)
-python scripts/paper_processor_daemon.py
+cp config.conf config.personal.conf   # then fill in keys and paths, see Configuration
 ```
 
-## Book Processing (Working)
+## Paper processing
 
-### What It Does
-- Extracts ISBNs from book photos using barcode detection and OCR
-- Looks up rich metadata from multiple international sources
-- Adds books to your Zotero library with smart tag management
-- Handles duplicates and provides interactive decision making
+### Quick start
 
-### Workflow
-1. **Take Photos** - Focus on ISBN/barcode area with good lighting
-2. **Transfer Photos** - Use your photo transfer script to move to `/mnt/i/FraMobil/Camera/Books/`
-3. **Process Photos** - Run `python scripts/find_isbn_from_photos.py`
-4. **Add to Zotero** - Run `python scripts/add_or_remove_books_zotero.py`
+1. **Start the daemon**
+   - Windows: double-click `scripts/start_scanner_daemon_restart.vbs` (starts or restarts it)
+   - WSL/Linux: `python scripts/paper_processor_daemon.py`
+2. **Scan** to the scanner folder (`[PATHS] scanner_papers_dir`), or drop PDFs there.
+3. **Review** each paper in the terminal menu.
+4. **Stop** with Ctrl+C.
 
-### Features
-- **Smart Image Processing** with Intel GPU optimization
-- **ISBN Pattern Recognition** with enhanced regex patterns
-- **Barcode Detection** using pyzbar (95% success rate)
-- **OCR Processing** with multiple preprocessing strategies
-- **International Metadata Sources** (OpenLibrary, Google Books, Norwegian National Library)
-- **Zotero Integration** with multi-digit input system
-- **Smart Tag Management** with configurable tag groups
+On Windows the daemon opens its own SumatraPDF window beside the terminal and reuses it for later papers without
+stealing focus. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for the optional `[PDF_VIEWER] sumatra_exe`
+setting.
 
-### Success Metrics
-- **Barcode detection**: 0.6 seconds (early exit)
-- **OCR detection**: 60-120 seconds (multiple strategies)
-- **Success rate**: 100% in recent tests
-- **Intel GPU**: Acceleration enabled and working
+The first scan of the day takes about 60 seconds (services start, Python imports); later scans about 5 seconds.
 
-## Paper Processing (Working)
+### Epson scanner settings
 
-### What It Does
-- **GROBID Integration** - Advanced academic paper metadata extraction using GROBID
-- **Smart Processing** - Extracts metadata from first 2 pages only (configurable)
-- **Document Type Detection** - Automatically identifies journal articles, books, conferences, theses, etc.
-- **Enhanced Metadata** - Extracts keywords, publisher, volume, issue, pages, language, conference info
-- **Fallback Processing** - Uses the configured Ollama model when GROBID is unavailable
-- Look up complete metadata from academic databases (CrossRef, arXiv)
-- Add papers to Zotero with proper file linking and organization
-- **Enhanced 3-step workflow** for attaching PDFs to existing Zotero items
+- In Epson Capture Pro set Send → Destination → **Do Nothing**. Save the PDF to the watch folder only; the daemon
+  picks it up.
+- Text Enhancement: **off** (better OCR).
+- Portrait: 400 dpi. Landscape two-up scans (split later): 600 dpi.
 
-### Enhanced 3-Step UX Workflow
-When a Zotero match is found, users get a sophisticated 3-step process:
+More: [SCANNER_SETUP.md](SCANNER_SETUP.md).
 
-#### Step 1: Metadata Comparison
-- Side-by-side comparison of extracted vs Zotero metadata
-- 6 user options including manual processing and creating new items
-- Field-by-field merging capability
+### What happens to each scan
 
-#### Step 2: Tags Comparison  
-- Integration with existing interactive tag system
-- Tag groups, online tags, and custom tag management
+1. **Preprocessing**, before any metadata extraction, so GROBID and DOI lookup read the corrected first page:
+   - document separator check
+   - two-up split, decided in this order:
+     1. `_double` in the file name: always split (fast 50/50).
+     2. No `_double`, but page 1 looks like a two-page spread: also split (fast 50/50).
+     3. Otherwise: no split.
 
-#### Step 3: Filename Editing
-- Filename preview and editing before processing
-- Choose between Zotero-based or OCR-based filename
-- Type a filename directly at the first prompt (or at the source-choice prompt) to use it as the terminal-edit default
-- Terminal editing for full control
-- Automatic validation and sanitization
+     Only landscape pages are split, and pages are clipped, not rasterized, so compression is kept. Details:
+     [SCANNER_SETUP.md](SCANNER_SETUP.md#two-up-_double-scans-and-automatic-splitting)
+   - optional page trim, then a PDF preview menu where you can switch to content-based gutter detection
+     (outer-edge fallback for skewed scans), add dark-border removal, change the split or trim, or separate
+     the PDF into several papers
+2. **Metadata extraction**: GROBID on the first two pages (avoids authors from the reference list), document type
+   detection, keywords, publisher, volume, issue, pages, language, conference info. Ollama is used when GROBID
+   is unavailable.
+3. **Zotero search** in the local database by author, with a fallback search on DOI, URL, title and year.
+   Weak name matches are shown as unconfirmed suggestions. You can type author names yourself.
+4. **Existing item chosen**: online search (CrossRef, OpenAlex, arXiv, PubMed) and an **Enrichment Review** page.
+   Auto-accept applies fill-only updates by default; manual review lets you pick fields, including explicit
+   overwrites. Thresholds and field policy: [`[ENRICHMENT]`](docs/CONFIGURATION.md#enrichment).
+5. **Metadata comparison**: side by side, with field-by-field merging, or create a new item instead.
+6. **Tags**: tag groups, online tags, custom tags.
+7. **Filename**: choose Zotero- or scan-based, or type your own; it is validated and sanitized.
+8. **Attach**: the preprocessed PDF is copied to `publications_dir` and linked to the Zotero item. Name conflicts
+   are resolved interactively.
 
-#### Step 4: PDF Attachment
-- Uses the PDF already preprocessed at the start of the scan (split/trim/border)
-- Conflict resolution with filename editing (when file exists)
-- Smart filename generation and duplicate handling
-- Complete file management and cleanup
+Every scan is logged to the scanned-papers CSV log. A lock prevents two daemons from running at once (checked
+locally and on the remote host).
 
-### PDF Preprocessing (runs first)
-- Runs immediately after document-separator check, **before** metadata extraction
-- Landscape/two-up split, optional trim, optional border removal, PDF PREVIEW menu
-- Ensures GROBID and DOI lookup read the corrected first page (e.g. right-hand page of a journal spread)
+### Document types and DOI lookup
 
-### Enrichment behavior (existing items)
-- After selecting an existing Zotero item, the daemon automatically:
-  - Searches online (CrossRef/arXiv/etc.), evaluates with a match policy
-  - Shows an **ENRICHMENT REVIEW** page before proceeding
-    - Auto-accept: defaults to apply after timeout (or Enter)
-    - Manual review: defaults to skip after timeout; allows applying all or selecting fields (including explicit overwrites)
+- **Type aliases:** labels such as `journal-article`, `article-journal` and `journal_article` are mapped to
+  Zotero `itemType` values through [`document_types.conf`](document_types.conf). Equivalent aliases do not cause
+  a conflict; configured partial matches score `0.3`. See
+  [Document type mappings](docs/CONFIGURATION.md#document-type-mappings). Restart the daemon after changes.
+- **DOI provenance:** only a DOI from an online API result (`doi_source: online`) or an existing Zotero item
+  (`doi_source: zotero`) triggers a direct DOI lookup. A GROBID-extracted DOI is kept but does not drive the
+  lookup, because OCR errors can produce a wrong identifier.
 
-Configuration: [`config.conf [ENRICHMENT]`](docs/CONFIGURATION.md#enrichment) controls thresholds, weights, and field policy for what can be auto-filled vs manual.
+## Book processing
 
-#### Document types and DOI lookup
-- **Type aliases:** Source labels such as `journal-article`, `article-journal`, and `journal_article` are mapped to Zotero `itemType` values through [`document_types.conf`](document_types.conf). The mapping is applied during enrichment scoring and planning, metadata merging, and Zotero item creation or updates. Equivalent aliases do not create a false conflict; configured partial matches contribute a score of `0.3`.
-- **DOI provenance:** Only a DOI from an online API result (`doi_source: online`) or an existing Zotero item (`doi_source: zotero`) triggers a direct DOI lookup. A GROBID-extracted DOI is retained, but does not drive direct lookup because OCR errors can produce an incorrect identifier; title and author searches can still run.
-- **Customization:** See [Document type mappings](docs/CONFIGURATION.md#document-type-mappings) before adding aliases or partial matches. Restart the daemon after changing `document_types.conf`.
+1. Photograph the ISBN or barcode area in good light.
+2. Move the photos to the photo folder (`[PATHS] scan_folder`).
+3. `python scripts/find_isbn_from_photos.py`: barcode detection (pyzbar) first, OCR with several preprocessing
+   strategies if that fails. Processed photos go to `done/` or `failed/`.
+4. `python scripts/add_or_remove_books_zotero.py`: looks up metadata (OpenLibrary, Google Books, national
+   libraries) and adds the books to Zotero with tag groups (`[TAG_GROUPS]`).
 
-### PDF Splitting Notes
-- Two-up splits use content-based gutter detection with an outer-edge fallback for skewed scans
-- Splits preserve original PDF compression by clipping pages instead of rasterizing
+For a single ISBN typed by hand: `python scripts/manual_isbn_metadata_search.py`.
 
-### Current Status
-✅ **Paper processing is fully implemented and working!** The interactive daemon provides a complete workflow for processing scanned academic papers with enhanced Zotero integration.
+## Other tools
 
-### Scaffold (available now)
-To preview the future workflow shape without changing current behavior, a minimal scaffold exists:
+### PDF
+
+- **`add_text_layer.py`**: adds a searchable Tesseract text layer (ocrmypdf) and keeps the page images. Details
+  below.
+- **`pdf_self_fixer.py`**: split, trim and border removal for a single PDF, outside the daemon.
+- **`process_pdf_unpaper.py`**: cleans scanned pages with unpaper.
+- **`ocr_pdf.py`**: English OCR with automatic rotation; falls back silently, so do not use it for text layers.
+- **`create_searchable_pdf.py`**: OCR with EasyOCR, PaddleOCR or Nougat; re-rasterizes pages.
+
+#### Searchable text layer (`add_text_layer.py`)
+
+Output is a sibling `{stem}_ocr.pdf`; the source is never overwritten.
 
 ```bash
-# Extract identifiers from the first page of a scanned PDF (heuristic)
-python scripts/process_scanned_papers.py /path/to/paper.pdf
-
-# Optional: use the Ollama stub (same output structure, placeholder source)
-python scripts/process_scanned_papers.py /path/to/paper.pdf --ollama
+# conda research-tools / research-tools-win, or .venv-win with ocrmypdf, tesseract, and gs on PATH
+python scripts/add_text_layer.py INPUT.pdf
+python scripts/add_text_layer.py INPUT.pdf --pages 1-3 --txt
+python scripts/add_text_layer.py INPUT.pdf --redo-ocr
+python scripts/add_text_layer.py INPUT.pdf --force-ocr
+python scripts/add_text_layer.py INPUT.pdf --clean   # unpaper; WSL research-tools if win-64 lacks it
 ```
 
-Notes:
-- First-page text extraction uses PyPDF2 if installed; otherwise it returns an empty string.
-- Identifier extraction uses a lightweight heuristic today and will be replaced by Ollama-based extraction in Phase 4.
+Existing text: default `--skip-text` (OCR pages with no layer). `--redo-ocr` replaces OCR-looking text and cannot
+be combined with `--deskew` or `--clean` (ocrmypdf limitation); the CLI omits deskew for `--redo-ocr` unless you
+pass `--deskew`, which then errors. Use `--force-ocr` if you need deskew (it rasterizes every page). `--clean` is
+off by default (unpaper can help noisy photocopies and can also damage thin strokes); if you pass it and `unpaper`
+is missing, the command fails with a WSL/apt or conda hint.
 
-## JSTOR Metadata Extraction (requires session cookies)
+Prefer whichever env already has `ocrmypdf`, `tesseract`, and `gs`. The wrapper sets `TESSDATA_PREFIX` from conda
+`share/tessdata` when that env var is missing (PowerShell often does not inherit conda-forge's `env_vars.d` JSON)
+and copies `configs/` from `Library/share/tessdata` when conda splits those trees. If `ocrmypdf` fails on import
+with `cannot import name '_ASCII_CHAR_INFO' from 'charset_normalizer.md'`, leftover pip `.pyd` files are shadowing
+conda's `charset-normalizer`: `pip uninstall charset-normalizer`, delete `md*.pyd` under site-packages, then
+`conda install -c conda-forge --force-reinstall charset-normalizer`.
 
-JSTOR pages are protected; you must supply your own browser cookies for the JSTOR client to fetch metadata/DOI:
+### Zotero library maintenance
 
-1. In your browser (logged into JSTOR), copy the request as cURL for a JSTOR page (e.g., `stable/353415`).
-2. Grab the entire `Cookie` header string (including HttpOnly entries) from that cURL.
-3. Run the test or any script that uses `JSTORClient` with env vars:
+All of these are safe to re-run; the ones that write default to a dry run or ask first.
+
+- **`fix_zotero_author_name_order.py`**: turns one-field names like `Brendon Swedlow` into `Swedlow, Brendon`.
+  Scan, confirm, back up, apply. Guide: [docs/fix_zotero_author_name_order.md](docs/fix_zotero_author_name_order.md).
+- **`fix_zotero_linked_pdf_attachment_titles.py`**: sets `contentType=application/pdf` on linked PDF
+  attachments so Zotero shows the PDF icon. `--apply` after reviewing the dry run.
+- **`backfill_missing_zotero_pdfs_from_logs.py`**: re-attaches PDFs that the scanned-papers log says were
+  processed but that are missing in Zotero.
+- **`import_arxiv_papers.py`**: batch import of arXiv papers: downloads the PDFs to `publications_dir` and
+  creates or links the Zotero items. `--dry-run` (default) writes a manifest CSV; `--apply` does it.
+
+### Logs
+
+- **`repopulate_scanned_papers_log.py`**: rebuilds the scanned-papers CSV log from text logs and folder scans.
+- **`process_scanned_papers.py`**: batch mode without Zotero: extracts metadata for every PDF in the scanner
+  folder, renames to `Author_Year_Title.pdf`, and moves to `done/` or `failed/`. The daemon is the normal route.
+
+### JSTOR metadata (requires session cookies)
+
+JSTOR pages are protected; supply your own browser cookies for `JSTORClient`:
+
+1. In a browser logged into JSTOR, copy the request as cURL for a JSTOR page (e.g. `stable/353415`).
+2. Take the whole `Cookie` header string (including HttpOnly entries) from that cURL.
+3. Run with environment variables:
 
 ```bash
 export JSTOR_COOKIE_HEADER="name1=value1; name2=value2; ..."
 export JSTOR_REFERER="https://www.jstor.org/stable/353415"   # optional override
+export JSTOR_HEADERS_JSON='{"user-agent": "...", "sec-ch-ua": "..."}'   # optional header override
 python tests/Test_JSTOR_DOI_Extraction.py
 ```
 
-Advanced: to override headers (e.g., sec-ch-ua), provide JSON:
-```bash
-export JSTOR_HEADERS_JSON='{"user-agent": "...", "sec-ch-ua": "..."}'
-```
-
-The test harness mirrors browser headers by default; only cookies are mandatory for access.
-
 ## Configuration
 
-The system uses a two-tier configuration approach:
+- **`config.conf`** (committed): defaults and placeholders.
+- **`config.personal.conf`** (gitignored, wins): your keys and paths.
+- **`document_types.conf`**: document type aliases.
+- **`shared_tools/api/national_library_config.yaml`**: endpoints and field mappings for the metadata APIs.
 
-1. **`config.conf`** (public, on GitHub) - Default settings
-2. **`config.personal.conf`** (private, NOT on GitHub) - Personal overrides
+Main sections of `config.conf`: `[PATHS]`, `[APIS]` (Zotero and CrossRef), `[API_PRIORITIES]` (order of
+CrossRef, OpenAlex, arXiv, PubMed), `[ENRICHMENT]`, `[GROBID]`, `[OLLAMA]`, `[DAEMON]`, `[TAG_GROUPS]`.
 
-### Key Configuration Sections
+Setup: [CONFIG_SETUP.md](CONFIG_SETUP.md). All options: [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
-#### TAG_GROUPS (for book processing)
-```ini
-[TAG_GROUPS]
-group1 = Eero har,personal,owned
-group2 = Eero hadde,gitt bort,donated
-group3 = political behavior,party preference,voting
-```
+## Tests
 
-#### APIS (Zotero credentials)
-```ini
-[APIS]
-zotero_api_key = your_api_key
-zotero_library_id = your_library_id
-zotero_library_type = user
-```
-
-## File Organization
-
-### Data Structure
-```
-data/
-├── books/          # 📚 Book processing results and logs
-├── papers/         # 📄 Paper processing results and logs  
-├── logs/           # 📝 Application logs (all scripts)
-├── cache/          # 💾 Temporary cache files
-├── output/         # 📤 Processed outputs
-└── temp/           # 🗂️ Temporary processing files
-```
-
-### File Naming Conventions
-
-#### Books
-- Photos: `IMG_YYYYMMDD_HHMMSS.jpg`
-- Processed: Moved to `done/` or `failed/` folders
-
-#### Papers (Planned)
-- Scanned: `scan_timestamp.pdf`
-- Processed: `{author}_{year}_{title}.pdf`
-
-## Technical Architecture
-
-### Current Implementation
-- **SmartIntegratedProcessorV3** - Advanced image processing with Intel GPU optimization
-- **ISBNExtractor** - Enhanced ISBN pattern recognition
-- **ZoteroProcessor** - Library integration with multi-digit input system
-- **MetadataExtractor** - International metadata lookup
-
-### Planned Enhancements
-- **Ollama Integration** - AI-powered identifier extraction for papers
-- **Academic Metadata APIs** - CrossRef, PubMed, arXiv, OpenAlex
-- **Unified Metadata System** - Smart routing between books and papers
-- **Hybrid Photo Processing** - Experimental document type classification
-
-For detailed technical architecture and development phases, see the [Implementation Plan](implementation-plan.md).
-
-## Development Status
-
-### ✅ Completed
-- Book processing with ISBN extraction
-- Zotero integration with multi-digit input
-- Intel GPU optimization
-- CSV logging system
-- Configuration management
-- International metadata sources
-- Ollama installation
-- **Complete interactive paper processing workflow**
-- **3-step UX flow for Zotero PDF attachment**
-- **Enhanced metadata comparison and merging**
-- **GROBID Integration** - Advanced academic paper metadata extraction
-- **Smart Author Extraction** - Page-limited processing to avoid citation pollution
-- **Document Type Detection** - Automatic classification of academic documents
-- **Enhanced Metadata Extraction** - Keywords, publisher, volume, issue, pages, language
-- **Path Utilities Refactoring** - Consolidated path handling, eliminated duplication, improved maintainability
-
-### 🚧 In Progress
-- Academic metadata APIs (Phase 4)
-- Unified metadata system (Phase 2-3)
-
-### 📋 Planned
-- Hybrid photo processing (Phase 8)
-- Advanced duplicate detection
-- Performance optimizations (Phase 7)
-- Local Zotero database integration (Phase 7)
-
-## Troubleshooting
-
-### Common Issues
-
-1. **No ISBNs found**: Run image processing first to populate the log
-2. **Configuration errors**: Check file paths and section names
-3. **API errors**: Verify Zotero credentials in config files
-4. **GPU issues**: Check Intel GPU drivers and OpenVINO installation
-
-### Debug Mode
-
-Enable debug output by setting environment variable:
 ```bash
-export DEBUG=1
-python scripts/add_or_remove_books_zotero.py
+conda run --no-capture-output -n research-tools pytest
 ```
 
-## Contributing
-
-This project follows the coding standards defined in `programming_preferences.md`. Key principles:
-- Use relative paths for all critical files
-- All scripts must source a single config file
-- Write robust, clear, and maintainable code
-- Follow industry best practices for security and testing
+- [`pytest.ini`](pytest.ini) collects only `tests/` and stops any test after 120 s.
+- `tests/conftest.py` points `publications_dir` at an empty temp folder, so the tests do not touch your library.
+- `test_filename_length.py` calls a real Ollama (about 4 minutes). Do not run two full suites at once.
 
 ## Documentation
 
-- **[Implementation Plan](implementation-plan.md)** - Detailed technical roadmap and development phases
-- **[Programming Preferences](programming_preferences.md)** - Coding standards and best practices
-- **[Ollama Setup](docs/ollama-network-sharing.md)** - Ollama installation and configuration
-- **[GPU Optimization](gpu-optimization-suggestions.md)** - Performance optimization options
-- **[GROBID Setup](GROBID_SETUP.md)** - GROBID integration and configuration guide
-- **[Path Utilities](scripts/PATH_UTILS_README.md)** - WSL/Windows path handling utilities documentation
+- [Implementation Plan](implementation-plan.md): roadmap and status
+- [Architecture](docs/ARCHITECTURE.md): daemon modules and how they fit together
+- [Configuration reference](docs/CONFIGURATION.md) and [setup](CONFIG_SETUP.md)
+- [Scanner setup](SCANNER_SETUP.md)
+- [GROBID setup](GROBID_SETUP.md)
+- [Ollama setup](docs/ollama-network-sharing.md)
+- [GPU optimization](docs/gpu-optimization-suggestions.md)
+- [Path utilities](scripts/PATH_UTILS_README.md): WSL/Windows path handling
+- [Programming preferences](programming_preferences.md): coding standards for this repo
 
 ## License
 
-[Add your license information here]
+MIT, see [LICENSE](LICENSE).
 
-## Support
-
-For detailed technical information, development status, and upcoming features, please refer to the [Implementation Plan](implementation-plan.md).
+Note: several scripts use [PyMuPDF](https://pymupdf.readthedocs.io/), which is licensed under AGPL-3.0. If you
+distribute a program that combines this code with PyMuPDF, the AGPL terms apply to that combined program.

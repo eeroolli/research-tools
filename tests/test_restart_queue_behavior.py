@@ -121,12 +121,14 @@ def test_run_processing_loop_restarts_current_file_before_next(
 def test_review_search_params_supports_z_back(
     daemon: PaperProcessorDaemon, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(daemon, "_input_with_timeout", lambda *_args, **_kwargs: "z")
-    title, authors, year_str, journal, skip_search, go_back = daemon.review_search_params(
-        "Some Title",
-        ["Alice Author"],
-        "1994",
-        "Some Journal",
+    monkeypatch.setattr(builtins, "input", lambda *_args, **_kwargs: "z")
+    title, authors, year_str, journal, skip_search, go_back, authors_edited = (
+        daemon.review_search_params(
+            "Some Title",
+            ["Alice Author"],
+            "1994",
+            "Some Journal",
+        )
     )
 
     assert title == "Some Title"
@@ -135,6 +137,7 @@ def test_review_search_params_supports_z_back(
     assert journal == "Some Journal"
     assert skip_search is False
     assert go_back is True
+    assert authors_edited is False
 
 
 def test_review_search_params_unknown_field_choice_shows_feedback_and_keeps_year(
@@ -142,19 +145,19 @@ def test_review_search_params_unknown_field_choice_shows_feedback_and_keeps_year
 ) -> None:
     """Typing a year at the field menu (e.g. 2004) is not a field key; year must stay unchanged."""
     answers = iter(["e", "2004", "", ""])
-
-    def _fake_input(*_args, **_kwargs):
-        return next(answers)
-
-    monkeypatch.setattr(daemon, "_input_with_timeout", _fake_input)
-    title, authors, year_str, journal, skip_search, go_back = daemon.review_search_params(
-        "Some Title",
-        ["Alice Author"],
-        "1954",
-        None,
+    monkeypatch.setattr(builtins, "input", lambda *_args, **_kwargs: next(answers))
+    title, authors, year_str, journal, skip_search, go_back, authors_edited = (
+        daemon.review_search_params(
+            "Some Title",
+            ["Alice Author"],
+            "1954",
+            None,
+        )
     )
 
     assert year_str == "1954"
+    assert authors == ["Alice Author"]
+    assert authors_edited is False
     assert skip_search is False
     assert go_back is False
     out = capsys.readouterr().out
@@ -165,22 +168,42 @@ def test_review_search_params_unknown_field_choice_shows_feedback_and_keeps_year
 def test_review_search_params_field_2_updates_year(
     daemon: PaperProcessorDaemon, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    answers = iter(["e", "2", "", ""])
-
-    def _fake_input(*_args, **_kwargs):
-        return next(answers)
-
-    monkeypatch.setattr(daemon, "_input_with_timeout", _fake_input)
-    input_answers = iter(["2004"])
-    monkeypatch.setattr(builtins, "input", lambda *_args, **_kwargs: next(input_answers))
-    title, authors, year_str, journal, skip_search, go_back = daemon.review_search_params(
-        "Some Title",
-        ["Alice Author"],
-        "1954",
-        None,
+    # Outer choice e; field 2; year value 2004; Done; Enter=search
+    answers = iter(["e", "2", "2004", "", ""])
+    monkeypatch.setattr(builtins, "input", lambda *_args, **_kwargs: next(answers))
+    title, authors, year_str, journal, skip_search, go_back, authors_edited = (
+        daemon.review_search_params(
+            "Some Title",
+            ["Alice Author"],
+            "1954",
+            None,
+        )
     )
 
     assert year_str == "2004"
+    assert skip_search is False
+    assert go_back is False
+    assert authors_edited is False
+
+
+def test_review_search_params_direct_author_name_replaces_authors(
+    daemon: PaperProcessorDaemon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Typing a full author name at the main prompt replaces extracted authors."""
+    daemon.author_validator = None
+    answers = iter(["David Hackett Fischer", ""])
+    monkeypatch.setattr(builtins, "input", lambda *_args, **_kwargs: next(answers))
+    title, authors, year_str, journal, skip_search, go_back, authors_edited = (
+        daemon.review_search_params(
+            None,
+            ["David, In", "Fischer, Hackett"],
+            "1970",
+            None,
+        )
+    )
+    assert authors_edited is True
+    assert authors == ["David Hackett Fischer"]
+    assert year_str == "1970"
     assert skip_search is False
     assert go_back is False
 

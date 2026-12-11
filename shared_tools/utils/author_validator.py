@@ -19,6 +19,11 @@ import configparser
 from difflib import SequenceMatcher
 
 from shared_tools.config.io import read_config_files
+from shared_tools.utils.author_name import (
+    MATCH_NONE,
+    authors_compatible,
+    parse_author_name,
+)
 from datetime import datetime
 
 
@@ -222,28 +227,21 @@ class AuthorValidator:
     
     def _extract_lastname(self, name: str) -> str:
         """
-        Extract last name from author name.
-        
-        Simple approach: last word in name is the last name.
-        
-        Args:
-            name: Author name in any format
-            
-        Returns:
-            Last name (lowercase)
+        Extract last name from author name (lowercase).
+
+        Accepts initials and Last, First / First Last forms via parse_author_name.
         """
-        name = name.strip()
-        
-        # Handle "Last, First" format - take first part
-        if ',' in name:
-            return name.split(',')[0].strip().lower()
-        
-        # Handle "First Last" format - take last word
-        parts = name.split()
-        if parts:
-            return parts[-1].strip().lower()
-        
-        return name.lower()
+        parsed = parse_author_name(name or "")
+        return (parsed.last_name or "").strip().lower()
+    
+    def _extract_given_name(self, name: str) -> str:
+        """
+        Extract given name from an author string (display form).
+
+        Surname-only → empty string.
+        """
+        parsed = parse_author_name(name or "")
+        return parsed.given_name or ""
     
     def _build_lastname_index(self):
         """Build simple last name index for all Zotero authors."""
@@ -257,6 +255,29 @@ class AuthorValidator:
                 self.lastname_index[lastname] = []
             
             self.lastname_index[lastname].append(full_name)
+    
+    def _filter_by_given_name(self, query_name: str, matches: List[Dict]) -> List[Dict]:
+        """Keep Zotero authors whose given names are compatible with query_name.
+
+        Surname-only queries return matches unchanged.
+        """
+        query = parse_author_name(query_name)
+        if not query.has_given:
+            return matches
+        filtered = []
+        for m in matches:
+            cand_name = m.get("name") or ""
+            # Prefer structured first_name/last_name when present
+            first = m.get("first_name") or ""
+            last = m.get("last_name") or ""
+            if first or last:
+                cand_raw = f"{first} {last}".strip() if first else last
+            else:
+                cand_raw = cand_name
+            strength = authors_compatible(query_name, cand_raw)
+            if strength != MATCH_NONE:
+                filtered.append(m)
+        return filtered
     
     def find_by_lastname(self, name: str) -> List[Dict]:
         """
@@ -284,6 +305,106 @@ class AuthorValidator:
             if info:
                 results.append(info)
         return results
+    
+    def resolve_list_entries(self, name: str) -> List[Dict]:
+        """
+        Resolve a typed/extracted author name into selection-list entries.
+        
+        Exact full-name hit → one recognized entry (keep typed display name).
+        Single last-name hit (surname-only or given-compatible) → recognized.
+        Surname-only with multiple hits → one entry per Zotero creator.
+        Full name / initials with multiple surname hits → filter by given-name
+            compatibility (D./DH/D.H./David Hacket all match David Hackett);
+            unique → resolve; multiple → list compatible only; none → keep typed.
+        No match → one unrecognized entry (OCR suggestion if available).
+        
+        Each entry has: name, paper_count, recognized, recognized_as.
+        """
+        name = (name or "").strip()
+        unknown = {
+            'name': name,
+            'paper_count': 0,
+            'recognized': False,
+            'recognized_as': None,
+        }
+        if not name:
+            return [unknown]
+        
+        parsed = parse_author_name(name)
+        # Prefer First Last display when user typed Last, First / brackets
+        display_name = parsed.full_name if parsed.last_name else name
+        
+        exact = self.get_author_info(name) or self.get_author_info(display_name)
+        if exact:
+            return [{
+                'name': display_name,
+                'paper_count': exact.get('paper_count', 0),
+                'recognized': True,
+                'recognized_as': exact.get('name'),
+            }]
+        
+        matches = self.find_by_lastname(name)
+        if not matches:
+            try:
+                suggestion = self.suggest_ocr_correction(name)
+                if suggestion:
+                    return [{
+                        'name': display_name,
+                        'paper_count': suggestion.get('paper_count', 0),
+                        'recognized': True,
+                        'recognized_as': suggestion.get('corrected_name'),
+                    }]
+            except Exception:
+                pass
+            return [{
+                'name': display_name,
+                'paper_count': 0,
+                'recognized': False,
+                'recognized_as': None,
+            }]
+        
+        if not parsed.has_given:
+            # Surname-only
+            if len(matches) == 1:
+                match = matches[0]
+                return [{
+                    'name': display_name,
+                    'paper_count': match.get('paper_count', 0),
+                    'recognized': True,
+                    'recognized_as': match.get('name'),
+                }]
+            return [{
+                'name': m['name'],
+                'paper_count': m.get('paper_count', 0),
+                'recognized': True,
+                'recognized_as': m['name'],
+            } for m in matches]
+        
+        # Has given name / initials: filter by compatibility
+        compatible = self._filter_by_given_name(name, matches)
+        if len(compatible) == 1:
+            match = compatible[0]
+            return [{
+                'name': match['name'],
+                'paper_count': match.get('paper_count', 0),
+                'recognized': True,
+                'recognized_as': match['name'],
+            }]
+        if len(compatible) > 1:
+            return [{
+                'name': m['name'],
+                'paper_count': m.get('paper_count', 0),
+                'recognized': True,
+                'recognized_as': m['name'],
+            } for m in compatible]
+        
+        # Surname hits exist but given names incompatible — keep typed as unknown
+        return [{
+            'name': display_name,
+            'paper_count': 0,
+            'recognized': False,
+            'recognized_as': None,
+        }]
     
     def suggest_ocr_correction(self, extracted_name: str, max_distance: int = 2) -> Optional[Dict]:
         """
@@ -411,33 +532,26 @@ class AuthorValidator:
         weak_matches = []
         
         for extracted_name in extracted_authors:
-            # Strategy 1: Try lastname matching first (fast, common case)
+            parsed = parse_author_name(extracted_name)
             lastname = self._extract_lastname(extracted_name)
             matches = []
+            lastname_hit = bool(lastname and lastname in self.lastname_index)
             
-            if lastname in self.lastname_index:
-                # Found matching last name(s) in Zotero
-                matches = self.lastname_index[lastname]
+            if lastname_hit:
+                matches = list(self.lastname_index[lastname])
             
             # Strategy 2: If no lastname match and partial allowed, try matching any part of the name.
-            # This handles cases where first/last names are swapped or only part extracted.
-            # Disabled when allow_partial_match=False (e.g. regex source) to avoid false positives.
-            #
-            # IMPORTANT: partial token matches are suggestions only (weak evidence).
-            # They should not be treated as confirmed Zotero author matches.
+            # Partial token matches are suggestions only (weak evidence).
             if not matches and allow_partial_match:
                 extracted_lower = extracted_name.lower()
-                # Extract all words from extracted name
-                extracted_words = [w.strip() for w in extracted_lower.replace(',', ' ').split() if len(w.strip()) >= 2]
-                
-                # Search for any Zotero author that contains any of these words
+                extracted_words = [
+                    w.strip() for w in extracted_lower.replace(',', ' ').split()
+                    if len(w.strip()) >= 2
+                ]
                 for author in self.zotero_authors:
                     author_lower = author['name'].lower()
-                    # Check if any word from extracted name appears in Zotero author name
                     if any(word in author_lower for word in extracted_words):
                         matches.append(author['name'])
-                
-                # Remove duplicates while preserving order
                 seen = set()
                 unique_matches = []
                 for match in matches:
@@ -446,22 +560,53 @@ class AuthorValidator:
                         unique_matches.append(match)
                 matches = unique_matches
             
-            if matches and lastname in self.lastname_index:
-                if len(matches) == 1:
-                    # Single match - use it
+            if matches and lastname_hit:
+                # Filter by given-name / initial compatibility when query has given names
+                if parsed.has_given:
+                    compatible = [
+                        m for m in matches
+                        if authors_compatible(extracted_name, m) != MATCH_NONE
+                    ]
+                    if len(compatible) == 1:
+                        known.append({
+                            'name': compatible[0],
+                            'original': extracted_name,
+                            'match_type': 'given_compatible',
+                            'alternatives': [],
+                        })
+                    elif len(compatible) > 1:
+                        known.append({
+                            'name': extracted_name,
+                            'original': extracted_name,
+                            'match_type': 'given_compatible_multiple',
+                            'alternatives': compatible,
+                        })
+                    else:
+                        # Same surname in Zotero but wrong given name — not a
+                        # confirmed match; surface surname siblings as weak hints.
+                        weak_matches.append({
+                            'name': extracted_name,
+                            'original': extracted_name,
+                            'match_type': 'surname_only_hint',
+                            'alternatives': matches,
+                        })
+                        unknown.append({
+                            'name': extracted_name,
+                            'suggestion': None,
+                        })
+                elif len(matches) == 1:
                     known.append({
                         'name': matches[0],
                         'original': extracted_name,
-                        'match_type': 'lastname' if lastname in self.lastname_index else 'partial',
-                        'alternatives': []
+                        'match_type': 'lastname',
+                        'alternatives': [],
                     })
                 else:
-                    # Multiple matches - keep extracted name, surface all matches as suggestions
                     known.append({
                         'name': extracted_name,
                         'original': extracted_name,
-                        'match_type': 'lastname_multiple' if lastname in self.lastname_index else 'partial_multiple',
-                        'alternatives': matches  # All Zotero candidates for UI disambiguation
+                        'match_type': 'lastname_multiple',
+                        'alternatives': matches,
                     })
             elif matches:
                 # Partial/token matches: keep as weak suggestions only.
@@ -472,10 +617,9 @@ class AuthorValidator:
                     'alternatives': matches,
                 })
             else:
-                # No match found - genuinely unknown
                 unknown.append({
                     'name': extracted_name,
-                    'suggestion': None
+                    'suggestion': None,
                 })
         
         # Calculate confidence
@@ -503,18 +647,31 @@ class AuthorValidator:
         """
         Get information about an author from Zotero collection.
         
-        Args:
-            author_name: Author name to look up
-            
-        Returns:
-            Dict with author info or None if not found
+        Matches First Last and Last, First as the same person when both
+        surname and given name are present and equal (case-insensitive).
         """
-        author_lower = author_name.lower()
+        if not author_name or not str(author_name).strip():
+            return None
+        query = parse_author_name(author_name)
+        query_lower = author_name.strip().lower()
+        query_full = query.full_name.casefold() if query.last_name else ""
         
-        # Check Zotero authors
         for author in self.zotero_authors:
-            if author['name'].lower() == author_lower:
+            name = author.get('name') or ''
+            if name.lower() == query_lower:
                 return author
+            cand = parse_author_name(name)
+            if query_full and cand.full_name.casefold() == query_full:
+                return author
+            # Structured fields
+            first = (author.get('first_name') or '').strip()
+            last = (author.get('last_name') or '').strip()
+            if last and query.last_name and last.casefold() == query.last_name.casefold():
+                if first and query.given_name:
+                    if first.casefold() == query.given_name.casefold():
+                        return author
+                elif not first and not query.has_given:
+                    return author
         
         return None
     

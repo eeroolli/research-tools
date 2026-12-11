@@ -20,7 +20,7 @@ This document describes the complete user experience flow for the paper processo
 ┌─────────────────────────────────────────────────────────────────┐
 │  1. File Detection (Watchdog)                                   │
 │     - PDF detected in watch directory                           │
-│     - Language prefix detected (NO_, EN_, DE_, FI_, SV_, DA_)   │
+│     - Language prefix detected (NO_, EN_, DE_, FI_, SV_/SE_, DA_)   │
 │     - File moved to processing queue                            │
 └─────────────────────────────────────────────────────────────────┘
                               │
@@ -65,6 +65,7 @@ This document describes the complete user experience flow for the paper processo
 │     - Interactive author list with numbers                       │
 │     - Exact, surname, and OCR-corrected Zotero recognition       │
 │     - Shared surnames expand to choices with paper counts        │
+│     - Weak name-only hits are marked as unconfirmed suggestions │
 │     - Options: select order, edit, add, delete                   │
 │     - Commands: '1', '12', 'all', 'e', 'n', '-1', 'z', 'r'      │
 └─────────────────────────────────────────────────────────────────┘
@@ -370,41 +371,44 @@ Behavior note:
 
 These words mean different things in this codebase and in the UX:
 
-- **Split (landscape / two-up):** Preprocessing that **reformats layout** inside one PDF—e.g. turning a landscape two-up scan into portrait-oriented pages (gutter detection, geometric 50/50, `_double` filename rule, “Split” lines on PDF PREVIEW). It is about **how each physical page is cut**, not about producing multiple library items from one file.
+- **Split (landscape / two-up):** Preprocessing that **reformats layout** inside one PDF—e.g. turning a landscape two-up scan into portrait-oriented pages (gutter detection, geometric 50/50, `_double` filename rule, “Split” lines on PDF PREVIEW). It is about **how each physical page is cut**, not about producing multiple library items from one file. **Portrait pages in a mixed PDF are left unsplit** (covers, chapter openers); only pages with width > height are cut.
 - **Separation (document separator):** Taking **one scan PDF** and writing **several output PDFs** (different papers/items), using separator sheets and/or a manual **separation plan** (`shared_tools/pdf/document_separator.py`). It applies whether the file is already portrait or still two-up; plan page numbers follow the file shown in **PDF PREVIEW** (often the preprocessed, post-split layout).
 
 ### 6. Intelligent Two-Up Page Splitting
-- **Landscape Detection:** Happens BEFORE border removal to ensure accurate detection even if border removal changes dimensions
-- **Detection Methods:**
-  - Checks for `_double.pdf` filename pattern (always attempts a fast 50/50 geometric split)
-  - For other files: Analyzes aspect ratio (>1.3) and content structure
-  - Stores detection results (dimensions, two-up status) before border removal
-- **Gutter Detection:** Available through **Improve split** in `PDF PREVIEW`; image analysis finds the actual gutter position instead of assuming 50%
+- **When a scan is split:** You decide at the scanner; the landscape profile ends the filename with `_double`. The daemon decides in this order:
+  1. `_double` in the file name: always split (fast 50/50).
+  2. No `_double`, but page 1 looks like a two-page spread: also split (fast 50/50). "Looks like" means aspect ratio > 1.3 and a two-up text layout on page 1.
+  3. Otherwise: no split.
+- **Per-page orientation:** During the split, portrait/square pages are copied as-is; only landscape pages are cut left/right. Gutter detection also ignores portrait pages and uses the first landscape page’s width for validation.
+- **Gutter Detection:** Only through **Improve border detection and split** in `PDF PREVIEW`; image analysis finds the actual gutter position instead of assuming 50%
 - **Dual Methods:** 
   - Spine detection for physical books (finds darker gray spine area)
   - Content detection for printed articles (finds minimum content density)
 - **Automatic Selection:** Chooses method based on signal strength (15% threshold)
 - **Border-Aware:** Accounts for dark borders when detecting gutter
 - **Multi-Page Validation:** Analyzes 3 pages for consistency
-- **Initial `_double` Workflow:** Landscape detection → 50/50 split without border removal → `PDF PREVIEW`
-- **Improved Workflow:** In `PDF PREVIEW`, choose **Improve split** to rerun from the original scan with border removal and gutter detection
+- **First pass:** 50/50 split without border removal → optional trim → `PDF PREVIEW`
+- **Improved pass:** In `PDF PREVIEW`, **Improve border detection and split** reruns from the original scan: border removal → gutter split → trim
 - **Fallback:** Uses geometric split (50%) if detection fails
 - **Benefit:** Significantly improves splitting accuracy for physical book scans with visible spines, works correctly even after border removal
 
 #### `PDF PREVIEW` preprocessing controls
 
-The menu is dynamic, but can offer:
+The menu is dynamic. Depending on the current state it offers:
 
-- **Accept and proceed** with the displayed PDF.
-- **Improve split**, **Use 50/50 split instead**, or **Drop split**.
-- **Add/Drop trimming** and **Drop border removal**.
+- **Accept and proceed** with the displayed PDF (Enter).
+- **Improve border detection and split**, **Use 50/50 split instead**, or **Drop split**.
+- **Drop border removal**.
+- **Add trimming**, **Add more pages to trim**, or **Drop trimming**.
 - **Split by manual definition**. Enter the left-page percentage from `30` to
-  `70`; for example, `55` produces a 55/45 split on every page.
+  `70`; for example, `55` produces a 55/45 split on every landscape page.
 - **Separate this PDF into files** for multiple papers, which is different from
   splitting a two-up page.
+- `z` restart this scan, `n` leave it in the watch folder and go to the next file,
+  `q` move it to manual review.
 
-Changing trim or border settings reruns preprocessing from the original scan while
-keeping the current split method, including a manual split ratio.
+Every change reruns preprocessing from the original scan, keeping the other current
+settings, including a manual split ratio.
 
 ### 6b. Document separator (one scan PDF → multiple papers)
 
@@ -602,9 +606,18 @@ paper flow.
 
 ### Non-Page Prompt Back Semantics
 
-For key non-page prompts (for example year confirmation and search-parameter review),
-`z` is treated as one-step back to the previous workflow stage. Any partial edits made
-inside the current prompt may be discarded when going back.
+The metadata and Zotero search prompts use these explicit `z` routes:
+
+- **Author selection** → document type. The daemon leaves the search loop before
+  showing document type again; it does not redisplay the same author page.
+- **Zotero matches or final no-match menu** → author selection. The complete detected
+  author list is restored before the author choices are shown again.
+- **Document type** → year confirmation. After the year is confirmed or changed, the
+  document-type menu is shown again.
+- **Year confirmation reached from document type** → restart the same scan at the
+  early preprocessing/preview flow.
+
+Partial edits made inside the stage being left may be discarded.
 
 ---
 
@@ -612,11 +625,11 @@ inside the current prompt may be discarded when going back.
 
 ### Input
 - **Watch directory:** `/mnt/i/FraScanner/papers/` (or configured path)
-- **Language prefixes:** `NO_`, `EN_`, `DE_`, `FI_`, `SV_`, `DA_`
+- **Language prefixes:** `NO_`, `EN_`, `DE_`, `FI_`, `SV_` / `SE_` (Swedish alias → ISO `sv`), `DA_`
 
 ### Processing
-- **Border removal:** System temp directory (e.g., `/tmp/pdf_borders_removed/`) - Happens FIRST
-- **Split PDFs:** System temp directory (e.g., `/tmp/pdf_splits/`) - Uses intelligent gutter detection
+- **Border removal:** System temp directory (e.g., `/tmp/pdf_borders_removed/`) - only when chosen in `PDF PREVIEW`; runs before the split
+- **Split PDFs:** System temp directory (e.g., `/tmp/pdf_splits/`) - 50/50 on the first pass, gutter detection when chosen in `PDF PREVIEW`
 
 ### Output
 - **Publications:** Configured path (e.g., `/mnt/g/My Drive/publications/`)

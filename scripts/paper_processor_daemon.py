@@ -22,6 +22,7 @@ import configparser
 import os
 import json
 import io
+import webbrowser
 from typing import Optional, Tuple, List, Dict
 import subprocess
 import socket
@@ -47,6 +48,8 @@ from shared_tools.zotero.paper_processor import ZoteroPaperProcessor
 from shared_tools.zotero.local_search import ZoteroLocalSearch
 from shared_tools.utils.filename_generator import FilenameGenerator
 from shared_tools.utils.author_extractor import AuthorExtractor
+from shared_tools.utils.author_name_splitter import as_name_str
+from shared_tools.utils.author_name import parse_author_list, parse_author_name
 from shared_tools.utils.text_ignore import sanitize_text
 from shared_tools.utils.grobid_validator import GrobidValidator
 from shared_tools.utils.author_filter import AuthorFilter
@@ -65,6 +68,14 @@ from shared_tools.utils.isbn_matcher import ISBNMatcher
 
 # Import border remover for scanned documents
 from shared_tools.pdf.border_remover import BorderRemover
+from shared_tools.pdf.trim_pages import (
+    TrimPageSpecError,
+    filter_trim_pages_to_count,
+    format_page_list,
+    map_current_view_to_source,
+    parse_page_spec,
+    union_trim_pages,
+)
 from shared_tools.pdf.document_separator import (
     SeparationPlanError,
     build_plan_from_drop_pages,
@@ -82,6 +93,19 @@ from shared_tools.ui.user_feedback import is_clear_field_input, print_unacceptab
 from shared_tools.daemon.service_manager import ServiceManager
 from shared_tools.daemon.config_loader import SecureConfigLoader
 from shared_tools.daemon.scanned_papers_logger import ScannedPapersLogger
+
+# Filename language prefixes → ISO 639-1 codes (Zotero-compatible).
+# SE_ is accepted as a Swedish alias; both SE_ and SV_ map to 'sv'.
+SCAN_LANGUAGE_MAP = {
+    'NO_': 'no',  # Norwegian
+    'EN_': 'en',  # English
+    'DE_': 'de',  # German
+    'FI_': 'fi',  # Finnish
+    'SV_': 'sv',  # Swedish (ISO 639-1)
+    'SE_': 'sv',  # Swedish alias (country-style prefix)
+    'DA_': 'da',  # Danish
+}
+SCAN_LANGUAGE_PREFIXES = tuple(SCAN_LANGUAGE_MAP.keys())
 
 
 class PaperProcessorDaemon:
@@ -149,8 +173,10 @@ class PaperProcessorDaemon:
         self.grobid_client = self.service_manager.grobid_client
         self.ollama_process = self.service_manager.ollama_process
         
-        # Window management
-        self._terminal_window_handle = None  # Store terminal window handle for positioning
+        # Window management (one-time layout + daemon-owned Sumatra)
+        self._terminal_window_handle = None
+        self._owned_sumatra_pid: Optional[int] = None
+        self._owned_sumatra_positioned = False
         
         # Initialize local Zotero search (read-only) - this is fast
         try:
@@ -233,6 +259,9 @@ class PaperProcessorDaemon:
         
         # Get DAEMON configuration
         self.remote_check_host = self.config.get('DAEMON', 'remote_check_host', fallback='').strip()
+        self.zotero_web_library_url = self.config.get(
+            'PATHS', 'zotero_web_library_url', fallback=''
+        ).strip()
         
         # Get GROBID configuration
         self.grobid_host = self.config.get('GROBID', 'host', fallback='localhost').strip()
@@ -1028,7 +1057,8 @@ class PaperProcessorDaemon:
             metadata: Metadata dict (may already have document_type from extraction)
             
         Returns:
-            Updated metadata dict with confirmed document_type, or None if cancelled
+            Updated metadata dict with confirmed document_type, None if cancelled,
+            or the string 'RESTART' if user requested a full restart.
         """
         # Document type mapping (same as handle_failed_extraction for consistency)
         doc_type_map = {
@@ -1047,91 +1077,126 @@ class PaperProcessorDaemon:
         # Reverse mapping: document_type -> number choice
         reverse_map = {v[0]: k for k, v in doc_type_map.items()}
         
-        current_type = metadata.get('document_type', '').lower()
-        
-        print("\n" + "="*60, flush=True)
-        print(Colors.colorize("📚 DOCUMENT TYPE", ColorScheme.PAGE_TITLE), flush=True)
-        print("="*60, flush=True)
-        print(Colors.colorize("Getting the document type right helps guide search strategies.", ColorScheme.ACTION), flush=True)
-        print(Colors.colorize("This ensures we search the right APIs and ask for relevant fields.", ColorScheme.ACTION), flush=True)
-        print(flush=True)
-        
-        if current_type and current_type in reverse_map:
-            # Show detected type and ask for confirmation
-            current_name = next(name for num, (typ, name) in doc_type_map.items() 
-                              if typ == current_type)
-            print(f"📄 Detected type: {current_name}")
-            print()
-            print(Colors.colorize("[Enter] = Keep this type", ColorScheme.LIST))
-            print(Colors.colorize("[1-9] = Change to a different type", ColorScheme.LIST))
-            print(Colors.colorize("[q] = Cancel and skip this document", ColorScheme.LIST))
-            print()
+        while True:
+            current_type = (metadata.get('document_type') or '').lower()
             
-            print("Document types:")
-            for num, (typ, name) in doc_type_map.items():
-                if num == '0':  # Skip 0, it's just an alias
-                    continue
-                marker = " ← detected" if typ == current_type else ""
-                print(Colors.colorize(f"  [{num}] {name}{marker}", ColorScheme.LIST))
-            print()
+            print("\n" + "="*60, flush=True)
+            print(Colors.colorize("📚 DOCUMENT TYPE", ColorScheme.PAGE_TITLE), flush=True)
+            print("="*60, flush=True)
+            print(Colors.colorize("Getting the document type right helps guide search strategies.", ColorScheme.ACTION), flush=True)
+            print(Colors.colorize("This ensures we search the right APIs and ask for relevant fields.", ColorScheme.ACTION), flush=True)
+            print(flush=True)
             
-            try:
-                choice = input("Your choice: ").strip().lower()
+            if current_type and current_type in reverse_map:
+                # Show detected type and ask for confirmation
+                current_name = next(name for num, (typ, name) in doc_type_map.items() 
+                                  if typ == current_type)
+                print(f"📄 Detected type: {current_name}")
+                print()
+                print(Colors.colorize("[Enter] = Keep this type", ColorScheme.LIST))
+                print(Colors.colorize("[1-9] = Change to a different type", ColorScheme.LIST))
+                print(Colors.colorize("[z] = Back to year confirmation", ColorScheme.LIST))
+                print(Colors.colorize("[r] = Restart from beginning", ColorScheme.LIST))
+                print(Colors.colorize("[q] = Cancel and skip this document", ColorScheme.LIST))
+                print()
                 
-                if choice == 'q' or choice == 'quit':
-                    return None
-                elif choice == '':
-                    # Keep detected type
-                    print(f"✅ Keeping: {current_name}")
-                    metadata['_type_confirmed'] = True
-                    return metadata
-                elif choice in doc_type_map:
-                    # Change type
-                    new_type, new_name = doc_type_map[choice]
-                    metadata['document_type'] = new_type
-                    print(f"✅ Changed to: {new_name}")
-                    metadata['_type_confirmed'] = True
-                    return metadata
-                else:
-                    print_unacceptable_input()
-                    print("Keeping the detected type.")
-                    return metadata
+                print("Document types:")
+                for num, (typ, name) in doc_type_map.items():
+                    if num == '0':  # Skip 0, it's just an alias
+                        continue
+                    marker = " ← detected" if typ == current_type else ""
+                    print(Colors.colorize(f"  [{num}] {name}{marker}", ColorScheme.LIST))
+                print()
+                
+                try:
+                    choice = input("Your choice: ").strip().lower()
                     
-            except (KeyboardInterrupt, EOFError):
-                print("\n❌ Cancelled")
-                return None
-        else:
-            # No type detected - ask user to select
-            print(Colors.colorize("No document type detected. Please select:", ColorScheme.ACTION))
-            print()
-            print(Colors.colorize("[1] Journal Article", ColorScheme.LIST))
-            print(Colors.colorize("[2] Book Chapter", ColorScheme.LIST))
-            print(Colors.colorize("[3] Conference Paper", ColorScheme.LIST))
-            print(Colors.colorize("[4] Book", ColorScheme.LIST))
-            print(Colors.colorize("[5] Thesis/Dissertation", ColorScheme.LIST))
-            print(Colors.colorize("[6] Report", ColorScheme.LIST))
-            print(Colors.colorize("[7] News Article", ColorScheme.LIST))
-            print(Colors.colorize("[8] Working Paper/preprint", ColorScheme.LIST))
-            print(Colors.colorize("[9] Other", ColorScheme.LIST))
-            print()
-            
-            try:
-                while True:
-                    choice = input("Document type: ").strip()
-                    if choice in doc_type_map:
-                        doc_type, doc_type_name = doc_type_map[choice]
-                        metadata['document_type'] = doc_type
-                        print(f"✅ Selected: {doc_type_name}")
+                    if choice == 'q' or choice == 'quit':
+                        return None
+                    elif choice == 'r':
+                        print("🔄 Restarting from beginning...")
+                        return 'RESTART'
+                    elif choice == 'z':
+                        print("⬅️  Going back to year confirmation...")
+                        metadata.pop('_year_confirmed', None)
+                        year_result = self.prompt_for_year(metadata, allow_back=True, force_prompt=True)
+                        if year_result == 'RESTART':
+                            return 'RESTART'
+                        if year_result == 'BACK':
+                            # Year is the previous interactive step before doc type;
+                            # treat as restart to preprocess preview.
+                            return 'RESTART'
+                        metadata = year_result
+                        continue
+                    elif choice == '':
+                        # Keep detected type
+                        print(f"✅ Keeping: {current_name}")
                         metadata['_type_confirmed'] = True
                         return metadata
-                    elif choice.lower() in ['q', 'quit', 'cancel']:
-                        return None
+                    elif choice in doc_type_map:
+                        # Change type
+                        new_type, new_name = doc_type_map[choice]
+                        metadata['document_type'] = new_type
+                        print(f"✅ Changed to: {new_name}")
+                        metadata['_type_confirmed'] = True
+                        return metadata
                     else:
                         print_unacceptable_input()
+                        print("Keeping the detected type.")
+                        metadata['_type_confirmed'] = True
+                        return metadata
                         
-            except (KeyboardInterrupt, EOFError):
-                print("\n❌ Cancelled")
-                return None
+                except (KeyboardInterrupt, EOFError):
+                    print("\n❌ Cancelled")
+                    return None
+            else:
+                # No type detected - ask user to select
+                print(Colors.colorize("No document type detected. Please select:", ColorScheme.ACTION))
+                print()
+                print(Colors.colorize("[1] Journal Article", ColorScheme.LIST))
+                print(Colors.colorize("[2] Book Chapter", ColorScheme.LIST))
+                print(Colors.colorize("[3] Conference Paper", ColorScheme.LIST))
+                print(Colors.colorize("[4] Book", ColorScheme.LIST))
+                print(Colors.colorize("[5] Thesis/Dissertation", ColorScheme.LIST))
+                print(Colors.colorize("[6] Report", ColorScheme.LIST))
+                print(Colors.colorize("[7] News Article", ColorScheme.LIST))
+                print(Colors.colorize("[8] Working Paper/preprint", ColorScheme.LIST))
+                print(Colors.colorize("[9] Other", ColorScheme.LIST))
+                print(Colors.colorize("[z] = Back to year confirmation", ColorScheme.LIST))
+                print(Colors.colorize("[r] = Restart from beginning", ColorScheme.LIST))
+                print()
+                
+                try:
+                    while True:
+                        choice = input("Document type: ").strip().lower()
+                        if choice in doc_type_map:
+                            doc_type, doc_type_name = doc_type_map[choice]
+                            metadata['document_type'] = doc_type
+                            print(f"✅ Selected: {doc_type_name}")
+                            metadata['_type_confirmed'] = True
+                            return metadata
+                        elif choice == 'z':
+                            print("⬅️  Going back to year confirmation...")
+                            metadata.pop('_year_confirmed', None)
+                            year_result = self.prompt_for_year(metadata, allow_back=True, force_prompt=True)
+                            if year_result == 'RESTART':
+                                return 'RESTART'
+                            if year_result == 'BACK':
+                                return 'RESTART'
+                            metadata = year_result
+                            break  # re-show doc type menu (outer while)
+                        elif choice == 'r':
+                            print("🔄 Restarting from beginning...")
+                            return 'RESTART'
+                        elif choice in ['q', 'quit', 'cancel']:
+                            return None
+                        else:
+                            print_unacceptable_input()
+                    continue
+                        
+                except (KeyboardInterrupt, EOFError):
+                    print("\n❌ Cancelled")
+                    return None
     
     def _display_metadata_universal(self, metadata: dict):
         """Universal metadata display that handles any document type and source.
@@ -1313,14 +1378,19 @@ class PaperProcessorDaemon:
                         if author_info.get('alternatives'):
                             alts = ', '.join(author_info['alternatives'][:2])
                             print(f"       Other options: {alts}")
+                    weak_names = set()
                     for author_info in validation.get('weak_author_matches', []):
                         author_name = author_info.get('name', '')
+                        weak_names.add((author_name or '').casefold())
                         author_display = Colors.colorize(author_name, color) if color else author_name
                         print(f"    ⚠️  {author_display} (possible Zotero match, unconfirmed)")
                         if author_info.get('alternatives'):
                             alts = ', '.join(author_info['alternatives'][:2])
                             print(f"       Possible matches: {alts}")
                     for author_info in validation['unknown_authors']:
+                        # Skip if already shown as weak surname hint
+                        if (author_info.get('name') or '').casefold() in weak_names:
+                            continue
                         author_display = Colors.colorize(author_info['name'], color) if color else author_info['name']
                         print(f"    🆕 {author_display} (new author)")
                 else:
@@ -1447,7 +1517,62 @@ class PaperProcessorDaemon:
             else:
                 print_unacceptable_input()
     
-    def search_and_display_local_zotero(self, metadata: dict, force_prompt_year: bool = False) -> tuple:
+    def _run_zotero_selection_loop(
+        self,
+        starting_metadata: dict,
+        pdf_path: Path,
+        *,
+        force_prompt_year: bool = False,
+        skip_author_select: bool = False,
+    ) -> tuple:
+        """Run Zotero selection/search loop with consistent z/r/q semantics.
+
+        Semantics:
+        - back_to_authors: re-enter search at author selection (stay in loop)
+        - back: leave loop so caller can re-show document type
+        - restart: restart processing for this same PDF
+        - quit: quit this PDF -> move to manual review
+
+        force_prompt_year / skip_author_select apply only on the first pass;
+        back_to_authors resets both so the user can change year/authors again.
+        """
+        current_metadata = starting_metadata
+        prompt_year = force_prompt_year
+        skip_authors = skip_author_select
+        while True:
+            action_value, selected_item_value, current_metadata = self.search_and_display_local_zotero(
+                current_metadata,
+                force_prompt_year=prompt_year,
+                skip_author_select=skip_authors,
+            )
+            # Only force year / skip author pick on the first entry.
+            prompt_year = False
+            skip_authors = False
+
+            if action_value == 'back_to_authors':
+                print("⬅️  Going back to author selection...")
+                if current_metadata.get('_all_authors'):
+                    current_metadata['authors'] = current_metadata['_all_authors'].copy()
+                continue
+            if action_value == 'back':
+                print("⬅️  Going back to previous step...")
+                return ('back', None, current_metadata)
+            if action_value == 'restart':
+                print("🔄 Restarting from beginning...")
+                return ('restart', None, current_metadata)
+            if action_value == 'quit':
+                print("📝 Quitting current PDF; moving to manual review...")
+                self.move_to_manual_review(pdf_path)
+                return ('handled', None, current_metadata)
+
+            return (action_value, selected_item_value, current_metadata)
+
+    def search_and_display_local_zotero(
+        self,
+        metadata: dict,
+        force_prompt_year: bool = False,
+        skip_author_select: bool = False,
+    ) -> tuple:
         """Interactive Zotero search with author selection and item selection.
         
         SAFETY: This method only performs READ operations on the database.
@@ -1463,10 +1588,13 @@ class PaperProcessorDaemon:
         Args:
             metadata: Metadata to search with
             force_prompt_year: If True, prompts for year even if one exists (allows changing)
+            skip_author_select: If True, use metadata['authors'] as-is without prompting
             
         Returns:
             Tuple of (action, selected_item, updated_metadata):
-            - action: 'select', 'search', 'edit', 'create', 'skip', 'quit', or 'none'
+            - action: 'select', 'search', 'edit', 'create', 'skip', 'quit',
+              'back' (leave to document type), 'back_to_authors' (re-show author select),
+              'restart', 'manual', or 'none'
             - selected_item: The selected Zotero item dict (if action='select')
             - updated_metadata: Metadata dict with any edits made during author selection
         """
@@ -1487,7 +1615,7 @@ class PaperProcessorDaemon:
                 print(Colors.colorize("[1] Enter a different year and search again", ColorScheme.LIST))
                 print(Colors.colorize("[2] Proceed to create new Zotero item using the current metadata (title, authors, year, DOI, etc.)", ColorScheme.LIST))
                 print(Colors.colorize("[3] Move to manual review", ColorScheme.LIST))
-                print(Colors.colorize("  (z) Back to previous step", ColorScheme.LIST))
+                print(Colors.colorize("  (z) Back to author selection", ColorScheme.LIST))
                 print()
 
                 while True:
@@ -1504,7 +1632,7 @@ class PaperProcessorDaemon:
                     elif final_choice == '3':
                         return ('manual', None, metadata)
                     elif final_choice == 'z':
-                        return ('back', None, metadata)
+                        return ('back_to_authors', None, metadata)
                     else:
                         print_unacceptable_input()
 
@@ -1605,7 +1733,9 @@ class PaperProcessorDaemon:
                 # Year only - prompt for author
                 print("\n📝 No authors or title found - please provide author name")
                 print("   (Cannot search effectively with year alone)")
-                author_input = input("First author's last name (or 'z' to skip, 'r' to restart): ").strip()
+                author_input = input(
+                    "First author (full name, initials, or surname; 'z' skip, 'r' restart): "
+                ).strip()
                 
                 if author_input.lower() == 'r':
                     return ('restart', None, metadata)
@@ -1613,9 +1743,10 @@ class PaperProcessorDaemon:
                     print("❌ No authors provided - cannot search")
                     return ('none', None, metadata)
                 elif author_input:
-                    # Add author to metadata and continue with author+year search
-                    metadata['authors'] = [author_input]
-                    self.logger.info(f"User provided author: {author_input}")
+                    resolved = self._resolve_typed_authors(author_input)
+                    metadata['authors'] = resolved if resolved else [author_input]
+                    metadata['_authors_user_edited'] = True
+                    self.logger.info(f"User provided author: {metadata['authors']}")
                     has_author = True
                     used_components = ["author", "year"]
                     # Will continue to author selection and search below
@@ -1678,16 +1809,23 @@ class PaperProcessorDaemon:
                 # #endregion
                 if action == 'select':
                     return (action, item, metadata)
+                # Pass through navigation / menu actions (do not fall into author refinement)
+                if action in ('back', 'back_to_authors', 'restart', 'quit', 'search', 'edit', 'create', 'skip'):
+                    return (action, item, metadata)
                 # If user doesn't select from matches, allow them to provide author for more refined search
                 if not has_author:
                     print("\n💡 No match selected. You can provide author name for more refined search.")
-                    author_input = input("First author's last name (or Enter to skip, 'r' to restart): ").strip()
+                    author_input = input(
+                        "First author (full name, initials, or surname; Enter=skip, 'r'=restart): "
+                    ).strip()
                     
                     if author_input.lower() == 'r':
                         return ('restart', None, metadata)
                     elif author_input:
-                        metadata['authors'] = [author_input]
-                        self.logger.info(f"User provided author for refined search: {author_input}")
+                        resolved = self._resolve_typed_authors(author_input)
+                        metadata['authors'] = resolved if resolved else [author_input]
+                        metadata['_authors_user_edited'] = True
+                        self.logger.info(f"User provided author for refined search: {metadata['authors']}")
                         has_author = True
                         # Continue to author-based search below
                     else:
@@ -1697,12 +1835,18 @@ class PaperProcessorDaemon:
                 # No matches from title/year search
                 if not has_author:
                     print("\n💡 No matches found. You can provide author name for refined search.")
-                    author_input = input("First author's last name (or Enter to skip, 'r' to restart): ").strip()
+                    author_input = input(
+                        "First author (full name, initials, or surname; Enter=skip, 'r'=restart): "
+                    ).strip()
                     if author_input.lower() == 'r':
                         return ('restart', None, metadata)
                     elif author_input:
-                        metadata['authors'] = [author_input]
-                        self.logger.info(f"User provided author for refined search (no initial matches): {author_input}")
+                        resolved = self._resolve_typed_authors(author_input)
+                        metadata['authors'] = resolved if resolved else [author_input]
+                        metadata['_authors_user_edited'] = True
+                        self.logger.info(
+                            f"User provided author for refined search (no initial matches): {metadata['authors']}"
+                        )
                         has_author = True
                     else:
                         # No author refinement provided - continue with unified no-match decision menu.
@@ -1711,8 +1855,12 @@ class PaperProcessorDaemon:
             # Step 5: Author-based search (for Priority 1, Priority 4 with author provided, or Priority 5)
             if has_author:
                 # If we already have authors from metadata, let user select which to use
+                # (unless skip_author_select: use current authors after metadata edit)
                 if metadata.get('authors'):
-                    selected_authors = self.select_authors_for_search(metadata['authors'].copy())
+                    if skip_author_select:
+                        selected_authors = metadata['authors'].copy()
+                    else:
+                        selected_authors = self.select_authors_for_search(metadata['authors'].copy())
                 else:
                     # Authors were just provided above, use them directly
                     selected_authors = metadata.get('authors', [])
@@ -1743,25 +1891,14 @@ class PaperProcessorDaemon:
                 else:
                     metadata['_all_authors'] = selected_authors.copy()
                 
-                # Search by selected authors with year filter
-                # Extract last names for search
+                # Search by selected authors with year filter.
+                # Pass full author strings (initials OK); ZoteroLocalSearch parses surnames.
+                # Keep author_lastnames for display; prefer parse_author_name.
                 author_lastnames = []
                 for author in selected_authors:
-                    # Handle "Lastname, FirstName" or "FirstName Lastname" format
-                    if ',' in author:
-                        # "Schultz, P" -> "Schultz"
-                        lastname = author.split(',')[0].strip()
-                    elif ' ' in author:
-                        # "P. Wesley Schultz" -> "Schultz"
-                        lastname = author.split()[-1]
-                    else:
-                        # "Schultz" -> "Schultz"
-                        lastname = author
-                    
-                    # Normalize lastname: remove OCR error characters (bullets, unusual punctuation)
-                    # Keep alphanumeric, spaces, hyphens, apostrophes, and periods
+                    parsed = parse_author_name(author)
+                    lastname = parsed.last_name or author
                     lastname = re.sub(r'[^\w\s\-\'\.]', '', lastname).strip()
-                    
                     author_lastnames.append(lastname)
 
                 # If user selected an author we can already resolve exactly from Zotero,
@@ -1782,7 +1919,19 @@ class PaperProcessorDaemon:
                 year_str = f" (year: {year})" if year else " (any year)"
                 doc_type = metadata.get('document_type')
                 doc_type_str = f" [type: {doc_type}]" if doc_type else ""
-                print(f"\n🔍 Searching Zotero database for authors (in order): {author_display}{year_str}{doc_type_str}")
+                title_for_search = (metadata.get('title') or '').strip()
+                title_str = f' [title: "{title_for_search}"]' if title_for_search else ""
+                print(
+                    f"\n🔍 Searching Zotero database for authors (in order): "
+                    f"{author_display}{year_str}{title_str}{doc_type_str}"
+                )
+
+                # Title/DOI metadata hits (not limited by year/type SQL filters) go first.
+                title_hits: List[Dict] = []
+                if title_for_search or metadata.get('doi') or metadata.get('url'):
+                    metadata_matches = self.local_zotero.search_by_metadata(metadata, max_matches=10)
+                    if metadata_matches:
+                        title_hits = [self._normalize_search_result(item) for item in metadata_matches]
                 
                 attempt_specs = [
                     {'year': year, 'document_type': doc_type, 'notice': None}
@@ -1816,7 +1965,25 @@ class PaperProcessorDaemon:
                     seen_attempts.add(key)
                     attempts.append(spec)
                 
-                author_arrow_str = ' → '.join([a.split()[-1] for a in selected_authors])
+                author_arrow_str = ' → '.join(
+                    [(parse_author_name(a).last_name or a.split()[-1]) for a in selected_authors]
+                )
+
+                def _item_key(item: dict) -> str:
+                    return str(item.get('key') or item.get('item_key') or '')
+
+                def _merge_title_and_author_hits(author_hits: list) -> list:
+                    """Prepend title/DOI hits; dedupe by item key (title hits win)."""
+                    merged = []
+                    seen_keys = set()
+                    for item in title_hits + author_hits:
+                        key = _item_key(item)
+                        if key and key in seen_keys:
+                            continue
+                        if key:
+                            seen_keys.add(key)
+                        merged.append(item)
+                    return merged
                 
                 db_unavailable = False
                 for spec in attempts:
@@ -1825,7 +1992,7 @@ class PaperProcessorDaemon:
                     if spec['notice']:
                         print(f"\n{spec['notice']}")
                     matches = self.local_zotero.search_by_authors_ordered(
-                        author_lastnames,
+                        selected_authors,
                         year=target_year,
                         limit=10,
                         document_type=target_type,
@@ -1840,9 +2007,12 @@ class PaperProcessorDaemon:
                         print("\n⚠️  Zotero database is currently locked or unavailable – cannot search for existing items by ordered authors.")
                         break
                     normalized_matches = [self._normalize_search_result(item) for item in matches]
+                    combined_matches = _merge_title_and_author_hits(normalized_matches)
                     
-                    if normalized_matches:
+                    if combined_matches:
                         search_info = f"by {author_arrow_str}"
+                        if title_for_search:
+                            search_info += f' / title "{title_for_search}"'
                         if target_year:
                             search_info += f" in {target_year}"
                         elif year:
@@ -1852,8 +2022,14 @@ class PaperProcessorDaemon:
                         elif target_type is None and doc_type:
                             search_info += " [all types]"
                         
-                        action, item = self.display_and_select_zotero_matches(normalized_matches, search_info)
+                        action, item = self.display_and_select_zotero_matches(combined_matches, search_info)
                         return (action, item, metadata)
+
+                # Author-ordered attempts empty, but title/DOI still found something.
+                if title_hits and not db_unavailable:
+                    search_info = f'by title "{title_for_search}"' if title_for_search else "by metadata"
+                    action, item = self.display_and_select_zotero_matches(title_hits, search_info)
+                    return (action, item, metadata)
                 
                 # Fallback: search broadly by first author's last name (only if DB available
                 # and we do not already have a confirmed Zotero author identity).
@@ -1881,7 +2057,7 @@ class PaperProcessorDaemon:
                     print(Colors.colorize("[1] Try again later (restart search)", ColorScheme.LIST))
                     print(Colors.colorize("[2] Proceed to create new Zotero item using the current metadata (title, authors, year, DOI, etc.)", ColorScheme.LIST))
                     print(Colors.colorize("[3] Move to manual review", ColorScheme.LIST))
-                    print(Colors.colorize("  (z) Back to previous step", ColorScheme.LIST))
+                    print(Colors.colorize("  (z) Back to author selection", ColorScheme.LIST))
                     print()
                     
                     while True:
@@ -1893,7 +2069,7 @@ class PaperProcessorDaemon:
                         elif final_choice == '3':
                             return ('manual', None, metadata)
                         elif final_choice == 'z':
-                            return ('back', None, metadata)
+                            return ('back_to_authors', None, metadata)
                         else:
                             print_unacceptable_input()
                     # Unreachable
@@ -2794,8 +2970,10 @@ class PaperProcessorDaemon:
         
         metadata = partial_metadata.copy()
         
-        # Get author
-        author = input("First author's last name (or 'z' to skip, 'r' to restart): ").strip()
+        # Get author (full name, initials, or surname)
+        author = input(
+            "First author (full name, initials, or surname; 'z' skip, 'r' restart): "
+        ).strip()
         if author.lower() == 'z':
             # Skip author entry
             pass
@@ -2803,11 +2981,14 @@ class PaperProcessorDaemon:
             # Restart - return special marker
             return {'_restart': True}
         elif author:
-            metadata['authors'] = [author]
+            resolved = self._resolve_typed_authors(author)
+            metadata['authors'] = resolved if resolved else [author]
+            metadata['_authors_user_edited'] = True
+            search_name = metadata['authors'][0]
             
             # Search local Zotero by author
-            print(f"\n🔍 Searching Zotero for papers by '{author}'...")
-            author_matches = self.local_zotero.search_by_author(author)
+            print(f"\n🔍 Searching Zotero for papers by '{search_name}'...")
+            author_matches = self.local_zotero.search_by_author(search_name)
             
             if author_matches is None:
                 print("\n⚠️  Zotero database is currently locked or unavailable – cannot search for existing items by this author.")
@@ -2884,27 +3065,178 @@ class PaperProcessorDaemon:
         print("\n✅ Manual metadata entry complete")
         return metadata
     
+    def _resolve_typed_authors(self, raw: str) -> List[str]:
+        """Parse user-typed author string(s) into a list of display names.
+
+        Accepts D. Fischer, DH Fischer, D.H. Fischer, [Fischer, David Hacket],
+        David Hacket Fischer, and multi-author input separated by ``;`` / ``and``.
+        """
+        new_list = parse_author_list(raw)
+        if not new_list:
+            return []
+        if not self.author_validator:
+            return new_list
+        resolved = []
+        for name in new_list:
+            entries = self.author_validator.resolve_list_entries(name)
+            if len(entries) == 1:
+                resolved.append(entries[0].get("name") or name)
+                continue
+            if len(entries) > 1:
+                print(f'\n  Zotero matches for "{name}":')
+                for i, entry in enumerate(entries[:10], 1):
+                    print(f"    [{i}] {entry.get('name')}")
+                print("  [0] Keep as entered")
+                try:
+                    from shared_tools.ui.input_timeout import drain_stdin
+                    drain_stdin(max_lines=3, timeout_per_line=0.05)
+                    pick = input("Your choice: ").strip()
+                except (KeyboardInterrupt, EOFError):
+                    pick = "0"
+                if pick.isdigit():
+                    idx = int(pick)
+                    if 1 <= idx <= len(entries):
+                        resolved.append(entries[idx - 1].get("name") or name)
+                        continue
+                resolved.append(name)
+                continue
+            resolved.append(name)
+        return resolved if resolved else new_list
+
     def review_search_params(
         self,
         title: Optional[str],
         authors: Optional[List[str]],
         year_str: Optional[str],
         journal: Optional[str],
-    ) -> Tuple[Optional[str], Optional[List[str]], Optional[str], Optional[str], bool, bool]:
+    ) -> Tuple[Optional[str], Optional[List[str]], Optional[str], Optional[str], bool, bool, bool]:
         """Show search parameters and let user confirm, edit, or skip online search.
 
         Returns:
-            (title, authors, year_str, journal, skip_search, go_back)
+            (title, authors, year_str, journal, skip_search, go_back, authors_edited)
             skip_search is True if user chose to skip online search.
             go_back is True if user chose to return to previous step.
+            authors_edited is True if the user changed Author(s).
         """
+        authors_edited = False
+
         def fmt(s: Optional[str]) -> str:
             return s if (s and str(s).strip()) else "(none)"
 
         def fmt_authors(a: Optional[List[str]]) -> str:
             if not a or not isinstance(a, list):
                 return "(none)"
-            return ", ".join(str(x).strip() for x in a if x and str(x).strip()) or "(none)"
+            # Use "; " so Last, First names are not mistaken for separate authors
+            return "; ".join(str(x).strip() for x in a if x and str(x).strip()) or "(none)"
+
+        def edit_authors_prompt() -> None:
+            nonlocal authors, authors_edited
+            current = fmt_authors(authors)
+            try:
+                from shared_tools.ui.input_timeout import drain_stdin
+                drain_stdin(max_lines=3, timeout_per_line=0.05)
+                print(
+                    "Tip: Accepts D. Fischer, DH Fischer, D.H. Fischer, "
+                    "[Fischer, David Hacket], David Hacket Fischer; "
+                    "separate multiple authors with ';' or 'and'."
+                )
+                new_val = input(f"Author(s) [{current}]: ")
+            except (KeyboardInterrupt, EOFError):
+                new_val = ""
+            if new_val is not None and str(new_val).strip():
+                authors = self._resolve_typed_authors(str(new_val).strip())
+                authors_edited = True
+
+        def edit_year_prompt() -> None:
+            nonlocal year_str
+            try:
+                from shared_tools.ui.input_timeout import drain_stdin
+                drain_stdin(max_lines=3, timeout_per_line=0.05)
+                new_val = input(f"Year [{fmt(year_str)}]: ")
+            except (KeyboardInterrupt, EOFError):
+                new_val = ""
+            if new_val is not None:
+                new_val = str(new_val).strip()
+                year_str = new_val if new_val else year_str
+
+        def edit_title_prompt() -> None:
+            nonlocal title
+            try:
+                from shared_tools.ui.input_timeout import drain_stdin
+                drain_stdin(max_lines=3, timeout_per_line=0.05)
+                new_val = input(f"Title [{fmt(title)}]: ")
+            except (KeyboardInterrupt, EOFError):
+                new_val = ""
+            if new_val is not None:
+                new_val = str(new_val).strip()
+                title = new_val if new_val else title
+
+        def edit_journal_prompt() -> None:
+            nonlocal journal
+            try:
+                from shared_tools.ui.input_timeout import drain_stdin
+                drain_stdin(max_lines=3, timeout_per_line=0.05)
+                new_val = input(f"Journal [{fmt(journal)}]: ")
+            except (KeyboardInterrupt, EOFError):
+                new_val = ""
+            if new_val is not None:
+                new_val = str(new_val).strip()
+                journal = new_val if new_val else journal
+
+        def run_edit_submenu(initial_field: Optional[str] = None) -> None:
+            """Edit submenu. Uses blocking input (no timeout) once editing."""
+            nonlocal authors, authors_edited
+            if initial_field in ("1", "2", "3", "4"):
+                field_choice = initial_field
+            else:
+                field_choice = None
+
+            while True:
+                if field_choice is None:
+                    print(
+                        "\nEdit field: [1] Author(s)  [2] Year  [3] Title  [4] Journal  "
+                        "[Enter] Done  [z] Back"
+                    )
+                    print(
+                        "Tip: To change the year, choose 2, then enter the year at the next prompt."
+                    )
+                    try:
+                        from shared_tools.ui.input_timeout import drain_stdin
+                        drain_stdin(max_lines=3, timeout_per_line=0.05)
+                        field_choice = input("Your choice: ").strip()
+                    except (KeyboardInterrupt, EOFError):
+                        field_choice = ""
+
+                if not field_choice:
+                    break
+                if field_choice.lower() == "z":
+                    break
+
+                if field_choice == "1":
+                    edit_authors_prompt()
+                elif field_choice == "2":
+                    edit_year_prompt()
+                elif field_choice == "3":
+                    edit_title_prompt()
+                elif field_choice == "4":
+                    edit_journal_prompt()
+                elif (
+                    len(field_choice) > 1
+                    and field_choice.lower() not in ("e", "s")
+                    and not (field_choice.isdigit() and len(field_choice) == 4)
+                ):
+                    # Typed an author name instead of a menu key → treat as authors
+                    # (reject bare 4-digit years — those belong under field 2)
+                    authors_list = self._resolve_typed_authors(field_choice)
+                    if authors_list:
+                        authors = authors_list
+                        authors_edited = True
+                        print(f"✅ Authors set to: {fmt_authors(authors)}")
+                    else:
+                        print_unacceptable_input()
+                else:
+                    print_unacceptable_input()
+                field_choice = None  # next iteration shows menu again
 
         while True:
             print("\n" + "=" * 60)
@@ -2914,108 +3246,42 @@ class PaperProcessorDaemon:
             print(f"  Title:     {fmt(title)}")
             print(f"  Journal:   {fmt(journal)}")
             print()
-            print("[Enter] = Search with these  |  [e] = Edit  |  [s] = Skip online search  |  [z] = Back")
-            choice = self._input_with_timeout("Your choice: ", default="", clear_buffered=True)
-            if choice is None:
-                choice = ""
-            choice = (choice or "").strip().lower()
+            print(
+                "[Enter] = Search with these  |  [e]/[1-4] = Edit  |  "
+                "[s] = Skip online search  |  [z] = Back"
+            )
+            # Free-text may be an author name — use blocking input after drain
+            try:
+                from shared_tools.ui.input_timeout import drain_stdin
+                drain_stdin(max_lines=3, timeout_per_line=0.05)
+                choice_raw = input("Your choice: ")
+            except (KeyboardInterrupt, EOFError):
+                choice_raw = ""
+            choice = (choice_raw or "").strip()
+            choice_lower = choice.lower()
 
-            if choice == "z":
-                return (title, authors, year_str, journal, False, True)
-            if choice == "s":
-                return (title, authors, year_str, journal, True, False)
-            if choice != "e":
-                return (title, authors, year_str, journal, False, False)
-
-            # Edit sub-menu
-            while True:
-                print("\nEdit field: [1] Author(s)  [2] Year  [3] Title  [4] Journal  [Enter] Done  [z] Back")
-                print(
-                    "Tip: To change the year, choose 2, then enter the year at the next prompt."
-                )
-                field_choice = self._input_with_timeout("Your choice: ", default="", clear_buffered=True)
-                if field_choice is None:
-                    field_choice = ""
-                field_choice = (field_choice or "").strip()
-                if not field_choice:
-                    break
-                if field_choice.lower() == "z":
-                    break
-
-                if field_choice == "1":
-                    current = fmt_authors(authors)
-                    # Free-text entry: no timeouts (user may take time to type).
-                    try:
-                        from shared_tools.ui.input_timeout import drain_stdin
-                        drain_stdin(max_lines=3, timeout_per_line=0.05)
-                        new_val = input(f"Author(s) (comma-separated) [{current}]: ")
-                    except (KeyboardInterrupt, EOFError):
-                        new_val = ""
-                    if new_val is not None and str(new_val).strip():
-                        new_list = [a.strip() for a in new_val.split(",") if a.strip()]
-                        if new_list and self.author_validator:
-                            resolved = []
-                            for name in new_list:
-                                result = self.author_validator.validate_authors([name])
-                                known = result.get("known_authors", [])
-                                if len(known) == 1 and known[0].get("alternatives"):
-                                    alts = known[0]["alternatives"]
-                                    if alts:
-                                        print(f"\n  Zotero matches for \"{name}\":")
-                                        for i, alt in enumerate(alts[:10], 1):
-                                            print(f"    [{i}] {alt}")
-                                        print("  [0] Keep as entered")
-                                        pick = self._input_with_timeout("Your choice: ", default="0", clear_buffered=True)
-                                        if pick and pick.strip().isdigit():
-                                            idx = int(pick.strip())
-                                            if 1 <= idx <= len(alts):
-                                                resolved.append(alts[idx - 1])
-                                                continue
-                                if len(known) == 1:
-                                    resolved.append(known[0]["name"])
-                                else:
-                                    resolved.append(name)
-                            authors = resolved if resolved else new_list
-                        else:
-                            authors = new_list
-
-                elif field_choice == "2":
-                    # Free-text entry: no timeouts (user may take time to type).
-                    try:
-                        from shared_tools.ui.input_timeout import drain_stdin
-                        drain_stdin(max_lines=3, timeout_per_line=0.05)
-                        new_val = input(f"Year [{fmt(year_str)}]: ")
-                    except (KeyboardInterrupt, EOFError):
-                        new_val = ""
-                    if new_val is not None:
-                        new_val = str(new_val).strip()
-                        year_str = new_val if new_val else year_str
-
-                elif field_choice == "3":
-                    # Free-text entry: no timeouts (user may take time to type).
-                    try:
-                        from shared_tools.ui.input_timeout import drain_stdin
-                        drain_stdin(max_lines=3, timeout_per_line=0.05)
-                        new_val = input(f"Title [{fmt(title)}]: ")
-                    except (KeyboardInterrupt, EOFError):
-                        new_val = ""
-                    if new_val is not None:
-                        new_val = str(new_val).strip()
-                        title = new_val if new_val else title
-
-                elif field_choice == "4":
-                    # Free-text entry: no timeouts (user may take time to type).
-                    try:
-                        from shared_tools.ui.input_timeout import drain_stdin
-                        drain_stdin(max_lines=3, timeout_per_line=0.05)
-                        new_val = input(f"Journal [{fmt(journal)}]: ")
-                    except (KeyboardInterrupt, EOFError):
-                        new_val = ""
-                    if new_val is not None:
-                        new_val = str(new_val).strip()
-                        journal = new_val if new_val else journal
-                else:
-                    print_unacceptable_input()
+            if choice_lower == "z":
+                return (title, authors, year_str, journal, False, True, authors_edited)
+            if choice_lower == "s":
+                return (title, authors, year_str, journal, True, False, authors_edited)
+            if choice_lower == "" or choice_lower == "e":
+                if choice_lower == "e":
+                    run_edit_submenu()
+                    continue
+                return (title, authors, year_str, journal, False, False, authors_edited)
+            if choice in ("1", "2", "3", "4"):
+                run_edit_submenu(initial_field=choice)
+                continue
+            # Typed something else (e.g. an author name) → treat as author edit, then continue
+            # Reject bare 4-digit years here (use [2] or [e] then 2 for year).
+            if len(choice) > 1 and not (choice.isdigit() and len(choice) == 4):
+                authors_list = self._resolve_typed_authors(choice)
+                if authors_list:
+                    authors = authors_list
+                    authors_edited = True
+                    print(f"✅ Authors set to: {fmt_authors(authors)}")
+                    continue
+            print_unacceptable_input()
     
     def _search_online_after_manual(self, metadata: dict) -> dict:
         """Run online lookups using manually entered metadata (papers and books)."""
@@ -3205,8 +3471,8 @@ class PaperProcessorDaemon:
         metadata = {
             'title': zotero_item.get('title', ''),
             'year': zotero_item.get('year', ''),
-            'document_type': zotero_item.get('itemType', 'unknown'),
-            'zotero_key': zotero_item.get('key'),
+            'document_type': zotero_item.get('itemType') or zotero_item.get('item_type') or 'unknown',
+            'zotero_key': zotero_item.get('key') or zotero_item.get('item_key'),
             'from_zotero': True,
             'source': 'Zotero',
             'method': 'zotero_manual'
@@ -3223,37 +3489,37 @@ class PaperProcessorDaemon:
                     authors.append(f"{last}, {first}" if first else last)
         metadata['authors'] = authors
         
-        # Copy other fields if present
-        if zotero_item.get('DOI'):
-            metadata['doi'] = zotero_item['DOI']
+        # Copy other fields if present. Accept Zotero names and mixed local_search keys.
+        doi = zotero_item.get('DOI') or zotero_item.get('doi')
+        if doi:
+            metadata['doi'] = doi
             metadata['doi_source'] = 'zotero'
         # Journal: prefer publicationTitle, fallback to journal (from local DB)
         if zotero_item.get('publicationTitle'):
             metadata['journal'] = zotero_item['publicationTitle']
         elif zotero_item.get('journal'):
             metadata['journal'] = zotero_item['journal']
-        if zotero_item.get('abstractNote'):
-            metadata['abstract'] = zotero_item['abstractNote']
-        # ISSN: check both uppercase and lowercase variants
-        if zotero_item.get('ISSN'):
-            metadata['issn'] = zotero_item['ISSN']
-        elif zotero_item.get('issn'):
-            metadata['issn'] = zotero_item['issn']
-        # URL
+        abstract = zotero_item.get('abstractNote') or zotero_item.get('abstract')
+        if abstract:
+            metadata['abstract'] = abstract
+        issn = zotero_item.get('ISSN') or zotero_item.get('issn')
+        if issn:
+            metadata['issn'] = issn
+        isbn = zotero_item.get('ISBN') or zotero_item.get('isbn')
+        if isbn:
+            metadata['isbn'] = isbn
         if zotero_item.get('url'):
             metadata['url'] = zotero_item['url']
-        # Pages
         if zotero_item.get('pages'):
             metadata['pages'] = zotero_item['pages']
-        # Volume
         if zotero_item.get('volume'):
             metadata['volume'] = zotero_item['volume']
-        # Issue
         if zotero_item.get('issue'):
             metadata['issue'] = zotero_item['issue']
-        # Publisher
         if zotero_item.get('publisher'):
             metadata['publisher'] = zotero_item['publisher']
+        if zotero_item.get('language'):
+            metadata['language'] = zotero_item['language']
         
         # #region agent log
         try:
@@ -3598,7 +3864,9 @@ class PaperProcessorDaemon:
             print("  (first)  Use only first author")
             print("  (last)   Use only last author")
         
-        new_raw = input("New authors (comma-separated; Enter=keep, space or '-'=clear, 'first', or 'last'): ")
+        new_raw = input(
+            "New authors (; or 'and' separated; Enter=keep, space or '-'=clear, 'first', or 'last'): "
+        )
         if is_clear_field_input(new_raw):
             edited['authors'] = []
             print("✅ All authors deleted")
@@ -3618,7 +3886,8 @@ class PaperProcessorDaemon:
                 else:
                     print("⚠️  No authors to select from")
             else:
-                edited['authors'] = [a.strip() for a in new_value.split(',') if a.strip()]
+                edited['authors'] = self._resolve_typed_authors(new_value)
+                edited['_authors_user_edited'] = True
         elif online_metadata and online_metadata.get('authors') and not edited.get('authors'):
             edited['authors'] = online_metadata['authors']
             print(f"✅ Auto-filled from online: {', '.join(online_metadata['authors'])}")
@@ -4717,13 +4986,11 @@ class PaperProcessorDaemon:
         Returns:
             True if file should be processed (academic paper)
         """
-        # Only process files with academic paper prefixes
-        prefixes = ['NO_', 'EN_', 'DE_', 'SV_', 'FI_', 'DA_']
         name_lower = filename.lower()
         # Ignore our own generated split artifacts to prevent double-processing
         if name_lower.endswith('_split.pdf'):
             return False
-        return any(filename.startswith(p) for p in prefixes)
+        return any(filename.startswith(p) for p in SCAN_LANGUAGE_PREFIXES)
 
     # ------------------------
     # Document separator (one PDF -> multiple PDFs)
@@ -4733,12 +5000,12 @@ class PaperProcessorDaemon:
     def _split_prefix_and_stem(filename: str) -> tuple[str, str]:
         """Return (scan_prefix, base_stem_without_prefix_and_ext).
 
-        Scan prefix must be one of: NO_, EN_, DE_, SV_, FI_, DA_.
+        Scan prefix must be one of SCAN_LANGUAGE_PREFIXES
+        (NO_, EN_, DE_, SV_, SE_, FI_, DA_).
         """
         name = str(filename)
-        prefix_candidates = ("NO_", "EN_", "DE_", "SV_", "FI_", "DA_")
         prefix = ""
-        for p in prefix_candidates:
+        for p in SCAN_LANGUAGE_PREFIXES:
             if name.startswith(p):
                 prefix = p
                 break
@@ -4945,14 +5212,10 @@ class PaperProcessorDaemon:
             pdf_path: Path to PDF file
             
         Returns:
-            None when finished (success, failed, or cancelled).
+            None when finished (success, failed, cancelled, or next-file skip).
             'RESTART' when the user requested restart from beginning; the caller
-            should re-queue the same path and run the next item.
+            should reprocess the same path immediately.
         """
-        # Clear any leftover Sumatra tabs from a prior run (Windows).
-        if sys.platform == 'win32':
-            self._close_sumatra_all_tabs()
-
         # Check if file exists before processing
         if not pdf_path.exists():
             self.logger.warning(f"File no longer exists, cannot process: {pdf_path}")
@@ -4960,12 +5223,8 @@ class PaperProcessorDaemon:
         
         self.logger.info(f"New scan: {pdf_path.name}")
         
-        # Open PDF in default viewer (non-blocking)
+        # Open in owned Sumatra (no focus steal / no re-snap)
         self._open_pdf_in_viewer(pdf_path)
-        
-        # Return focus to terminal after opening PDF
-        time.sleep(0.5)  # Small delay to ensure PDF viewer is ready
-        self._return_focus_to_terminal()
         
         # Remember the original scan path for final move operations
         self._original_scan_path = Path(pdf_path)
@@ -5006,8 +5265,11 @@ class PaperProcessorDaemon:
                     print("\n🔄 Document separator: output PDFs were queued; continuing with the queue.")
                     return
                 if final_state.get('back'):
-                    print("\n⬅️  Cancelled this scan — restarting from beginning...")
+                    print("\n🔄 Restarting this scan from the beginning...")
                     return 'RESTART'
+                if final_state.get('next'):
+                    print("\n➡️  Leaving this scan in the watch folder — continuing with next file...")
+                    return
                 if final_state.get('quit'):
                     moved = self.move_to_manual_review(pdf_path)
                     if moved:
@@ -5159,12 +5421,16 @@ class PaperProcessorDaemon:
                     
                     # Pre-search review: let user confirm, edit, or skip online search (journal articles etc.)
                     if doc_type not in ['book', 'book_chapter'] and not skip_metadata_search:
-                        title, authors, year_str, journal, skip_search, go_back = self.review_search_params(
+                        (
+                            title, authors, year_str, journal,
+                            skip_search, go_back, authors_edited,
+                        ) = self.review_search_params(
                             title, authors, year_str, journal
                         )
                         if go_back:
-                            print("⬅️  Going back to previous step...")
-                            return 'RESTART'
+                            # Leave review page; proceed with current params (extraction is non-interactive).
+                            print("⬅️  Leaving search-parameter review...")
+                            skip_search = False
                         if skip_search:
                             has_search_params = False
                         else:
@@ -5172,6 +5438,8 @@ class PaperProcessorDaemon:
                             metadata['authors'] = authors
                             metadata['year'] = year_str
                             metadata['journal'] = journal
+                            if authors_edited:
+                                metadata['_authors_user_edited'] = True
                             result['metadata'] = metadata
                             year_int = None
                             if year_str and year_str.isdigit():
@@ -5457,10 +5725,14 @@ class PaperProcessorDaemon:
                     metadata['extraction_method'] = result.get('method')
                 
                 # Filter garbage authors (keeps only known authors when extraction is poor)
-                # For GROBID, also validates against document text to filter hallucinations
+                # For GROBID, also validates against document text to filter hallucinations.
+                # Skip when the user already edited authors in review_search_params.
                 identifiers = result.get('identifiers_found', {})
                 regex_authors_for_merge = identifiers.get('regex_authors', []) if isinstance(identifiers, dict) else []
-                metadata = self.filter_garbage_authors(metadata, pdf_path=pdf_to_use, regex_authors=regex_authors_for_merge)
+                if not metadata.get('_authors_user_edited'):
+                    metadata = self.filter_garbage_authors(
+                        metadata, pdf_path=pdf_to_use, regex_authors=regex_authors_for_merge
+                    )
 
                 # Check if we should skip year prompt (valid DOI + successful API lookup)
                 identifiers = result.get('identifiers_found', {})
@@ -5552,7 +5824,7 @@ class PaperProcessorDaemon:
                                 break
                             elif year_input.lower() == 'z':
                                 print("⬅️  Going back to previous step...")
-                                return
+                                return 'RESTART'
                             elif year_input.lower() == 'r':
                                 # User wants to restart - go back to beginning of process_paper
                                 print("🔄 Restarting from beginning...")
@@ -5584,9 +5856,9 @@ class PaperProcessorDaemon:
                     year_result = self.prompt_for_year(metadata, allow_back=True)
                     # Handle special return values
                     if year_result == 'BACK':
-                        # User cancelled - return gracefully, daemon continues watching
-                        print("\n⏸️  Returning to watch mode - ready for next scan")
-                        return
+                        # Previous interactive step is preprocess preview → restart paper
+                        print("⬅️  Going back to previous step...")
+                        return 'RESTART'
                     elif year_result == 'RESTART':
                         # User wants to restart processing this file
                         print("🔄 Restarting from beginning...")
@@ -5612,6 +5884,8 @@ class PaperProcessorDaemon:
                 else:
                     # Confirm/select document type early (after year entry)
                     metadata = self.confirm_document_type_early(metadata)
+                    if metadata == 'RESTART':
+                        return 'RESTART'
                     if metadata is None:
                         # User cancelled
                         self.move_to_failed(pdf_path)
@@ -5668,40 +5942,49 @@ class PaperProcessorDaemon:
             updated_metadata = metadata.copy()  # Track any edits made during search
             should_restart_search = False
             
-            def _run_zotero_selection_loop(starting_metadata: dict, *, force_prompt_year: bool = False):
-                """Run Zotero selection/search loop with consistent z/r/q semantics.
+            def _run_zotero_selection_loop(
+                starting_metadata: dict,
+                *,
+                force_prompt_year: bool = False,
+                skip_author_select: bool = False,
+            ):
+                return self._run_zotero_selection_loop(
+                    starting_metadata,
+                    pdf_path,
+                    force_prompt_year=force_prompt_year,
+                    skip_author_select=skip_author_select,
+                )
 
-                Semantics:
-                - back: go back one page (stay on this PDF) -> re-enter selection
-                - restart: restart processing for this same PDF -> signal caller
-                - quit: quit this PDF -> move to manual review
-                """
-                current_metadata = starting_metadata
-                while True:
-                    action_value, selected_item_value, current_metadata = self.search_and_display_local_zotero(
-                        current_metadata,
-                        force_prompt_year=force_prompt_year,
-                    )
-
-                    if action_value == 'back':
-                        print("⬅️  Going back to previous step...")
-                        continue
-                    if action_value == 'restart':
-                        print("🔄 Restarting from beginning...")
-                        return ('restart', None, current_metadata)
-                    if action_value == 'quit':
-                        print("📝 Quitting current PDF; moving to manual review...")
-                        self.move_to_manual_review(pdf_path)
-                        return ('handled', None, current_metadata)
-
-                    return (action_value, selected_item_value, current_metadata)
+            def _reconfirm_doc_type_after_back(meta: dict) -> tuple:
+                """After author-select back: re-show doc type, then return next Zotero action."""
+                print("⬅️  Going back to document type...")
+                meta = dict(meta)
+                meta.pop('_type_confirmed', None)
+                type_result = self.confirm_document_type_early(meta)
+                if type_result is None:
+                    self.move_to_failed(pdf_path)
+                    return ('handled', None, meta)
+                if type_result == 'RESTART':
+                    return ('restart', None, meta)
+                return _run_zotero_selection_loop(type_result)
 
             if self.local_zotero:
-                action, selected_item, updated_metadata = _run_zotero_selection_loop(updated_metadata)
-                if action == 'restart':
-                    return 'RESTART'
-                if action == 'handled':
-                    return
+                while True:
+                    action, selected_item, updated_metadata = _run_zotero_selection_loop(updated_metadata)
+                    if action == 'restart':
+                        return 'RESTART'
+                    if action == 'handled':
+                        return
+                    if action == 'back':
+                        action, selected_item, updated_metadata = _reconfirm_doc_type_after_back(updated_metadata)
+                        if action == 'restart':
+                            return 'RESTART'
+                        if action == 'handled':
+                            return
+                        if action == 'back':
+                            continue
+                        break
+                    break
             
             def _handle_zotero_action(action_value, selected_item_value, metadata_value):
                 """Handle a resolved Zotero action.
@@ -5709,15 +5992,20 @@ class PaperProcessorDaemon:
                 Returns:
                     - 'handled': action completed for this paper
                     - 'continue_selection': return to Zotero selection flow
+                    - 'continue_selection_force_year': re-search; prompt year; keep authors
+                    - 'continue_selection_skip_authors': re-search with edited metadata as-is
+                    - 'back_to_doc_type': author-select back; re-show document type
                     - 'exit': stop current paper processing
                     - 'restart': restart current paper from beginning
                 """
                 action_value = (str(action_value).strip().lower() if action_value is not None else 'none')
                 self.logger.info(f"Zotero search action resolved to: {action_value}")
 
-                if action_value == 'select' and selected_item_value:
-                    # User selected an item - offer to attach PDF (use preprocessed working PDF)
-                    selection_outcome = self.handle_item_selected(pdf_to_use, metadata_value, selected_item_value)
+                if action_value == 'back':
+                    return 'back_to_doc_type'
+                elif action_value == 'select' and selected_item_value:
+                    # Scan identity stays the watch-folder file; preview/attach use _working_pdf.
+                    selection_outcome = self.handle_item_selected(pdf_path, metadata_value, selected_item_value)
                     if selection_outcome == 'back_to_item_selection':
                         return 'continue_selection'
                     if selection_outcome == 'restart':
@@ -5728,37 +6016,20 @@ class PaperProcessorDaemon:
                         return 'exit'
                     return 'handled'
                 elif action_value == 'search':
-                    # User wants to search again - allow year editing by clearing confirmation flag
+                    # Change author/year: keep the selected author list; outer loop re-prompts year.
                     if metadata_value.get('_year_confirmed'):
                         metadata_value.pop('_year_confirmed', None)
-                    # Reset authors to full set if available, then recursive call
-                    if metadata_value.get('_all_authors'):
-                        metadata_value['authors'] = metadata_value['_all_authors'].copy()
-                    action2, selected_item2, metadata_value = _run_zotero_selection_loop(
-                        metadata_value,
-                        force_prompt_year=True,
-                    )
-                    action2_outcome = _handle_zotero_action(action2, selected_item2, metadata_value)
-                    if action2_outcome in ('continue_selection', 'handled'):
-                        return action2_outcome
-                    if action2_outcome == 'restart':
-                        return 'restart'
-                    return 'exit'
+                    return 'continue_selection_force_year'
                 elif action_value == 'edit':
-                    # Edit metadata then search again
+                    # Edit metadata then search again (outer loop skips author picker once).
                     print("\n✏️  Editing metadata...")
                     edited_metadata = self.edit_metadata_interactively(metadata_value)
 
                     if edited_metadata:
-                        # Re-run Zotero search with edited metadata
+                        metadata_value.clear()
+                        metadata_value.update(edited_metadata)
                         print("\n🔍 Searching Zotero with edited metadata...")
-                        action2, selected_item2, final_metadata = _run_zotero_selection_loop(edited_metadata)
-                        action2_outcome = _handle_zotero_action(action2, selected_item2, final_metadata)
-                        if action2_outcome in ('continue_selection', 'handled'):
-                            return action2_outcome
-                        if action2_outcome == 'restart':
-                            return 'restart'
-                        return 'exit'
+                        return 'continue_selection_skip_authors'
 
                     # User cancelled editing
                     print("❌ Metadata editing cancelled")
@@ -5766,12 +6037,13 @@ class PaperProcessorDaemon:
                     return 'handled'
                 elif action_value == 'create':
                     # Create new Zotero item with online library check
-                    # Use metadata_value which includes any edited authors
+                    # Use metadata_value which includes any edited authors.
+                    # Pass watch-folder scan; attach copies from _working_pdf when set.
                     self.logger.info(
-                        f"Dispatching create flow for {pdf_to_use.name} "
+                        f"Dispatching create flow for {pdf_path.name} "
                         f"(title='{(metadata_value or {}).get('title', '')[:80]}')"
                     )
-                    success = self.handle_create_new_item(pdf_to_use, metadata_value)
+                    success = self.handle_create_new_item(pdf_path, metadata_value)
                     if not success:
                         # User cancelled or error occurred; avoid silent "jump" to next scan.
                         print("❌ Item creation cancelled or failed; moved to manual review.")
@@ -5798,15 +6070,48 @@ class PaperProcessorDaemon:
                 print("⚠️  Unrecognized action; returning to Zotero selection (no file move).")
                 return 'continue_selection'
 
+            def _resume_zotero_selection(*, force_prompt_year: bool = False, skip_author_select: bool = False):
+                """Re-enter Zotero selection; handle restart/quit/back like the outer loop."""
+                next_action, next_item, next_meta = _run_zotero_selection_loop(
+                    updated_metadata,
+                    force_prompt_year=force_prompt_year,
+                    skip_author_select=skip_author_select,
+                )
+                if next_action == 'restart':
+                    return ('restart', None, next_meta)
+                if next_action == 'handled':
+                    return ('handled', None, next_meta)
+                if next_action == 'back':
+                    return _reconfirm_doc_type_after_back(next_meta)
+                return (next_action, next_item, next_meta)
+
             # Step 4: Handle action from Zotero search
             while True:
                 action_outcome = _handle_zotero_action(action, selected_item, updated_metadata)
-                if action_outcome == 'continue_selection':
-                    action, selected_item, updated_metadata = _run_zotero_selection_loop(updated_metadata)
+                if action_outcome == 'back_to_doc_type':
+                    action, selected_item, updated_metadata = _reconfirm_doc_type_after_back(updated_metadata)
                     if action == 'restart':
                         return 'RESTART'
                     if action == 'handled':
                         return
+                    if action == 'back':
+                        continue
+                    continue
+                if action_outcome in (
+                    'continue_selection',
+                    'continue_selection_force_year',
+                    'continue_selection_skip_authors',
+                ):
+                    action, selected_item, updated_metadata = _resume_zotero_selection(
+                        force_prompt_year=(action_outcome == 'continue_selection_force_year'),
+                        skip_author_select=(action_outcome == 'continue_selection_skip_authors'),
+                    )
+                    if action == 'restart':
+                        return 'RESTART'
+                    if action == 'handled':
+                        return
+                    if action == 'back':
+                        continue
                     continue
                 if action_outcome == 'restart':
                     return 'RESTART'
@@ -6364,8 +6669,15 @@ class PaperProcessorDaemon:
 
     @staticmethod
     def _stem_for_preprocessed_artifacts(pdf_path: Path) -> str:
-        """Stem for PREPROCESSED_* temps; strip `_double` tag, keep optional DCP counter."""
-        return PaperProcessorDaemon._DOUBLE_STEM_RE.sub("", pdf_path.stem)
+        """Stem for PREPROCESSED_* temps; strip `_double` tag, keep optional DCP counter.
+
+        If the input is already a PREPROCESSED_* artifact (border → split chain),
+        strip that prefix once so names do not become PREPROCESSED_PREPROCESSED_*.
+        """
+        stem = pdf_path.stem
+        while stem.startswith("PREPROCESSED_"):
+            stem = stem[len("PREPROCESSED_"):]
+        return PaperProcessorDaemon._DOUBLE_STEM_RE.sub("", stem)
 
     def _preprocess_split_if_needed(self, pdf_path: Path) -> Optional[Path]:
         """Detect and split two-up pages when appropriate.
@@ -6427,6 +6739,7 @@ class PaperProcessorDaemon:
         split_method: str = 'auto',  # 'auto', '50-50', 'none', 'manual'
         trim_leading: bool = True,
         manual_split_ratio: Optional[float] = None,
+        trim_pages: Optional[List[int]] = None,
     ) -> tuple[Optional[Path], dict]:
         """Preprocess PDF with specified options.
         
@@ -6438,8 +6751,10 @@ class PaperProcessorDaemon:
             border_removal: Whether to remove borders
             split_method: Split method - 'auto' (gutter detection), '50-50' (geometric),
                 'manual' (custom ratio), 'none' (no split)
-            trim_leading: Whether to trim leading pages
+            trim_leading: Whether to prompt for trim when trim_pages is empty
             manual_split_ratio: Left-page percentage (30-70) when split_method is 'manual'
+            trim_pages: 1-based page indices to drop (post-split). When non-empty,
+                applied silently with no prompt.
         
         Returns:
             Tuple of (processed_pdf_path, preprocessing_state)
@@ -6451,6 +6766,7 @@ class PaperProcessorDaemon:
               - split_reason: str (optional, e.g. 'filename_double', 'landscape_two_up')
               - manual_split_ratio: float (optional, when method is manual)
               - trim_leading: bool
+              - trim_pages: list[int] (1-based pages dropped; empty if none)
         """
         current_pdf = pdf_path
         # Store original filename for _double detection (before any renaming)
@@ -6461,6 +6777,7 @@ class PaperProcessorDaemon:
             'split_method': 'none',
             'split_attempted': False,
             'trim_leading': False,
+            'trim_pages': [],
         }
         
         # Step 1: Remove borders if requested
@@ -6600,13 +6917,45 @@ class PaperProcessorDaemon:
                         )
                         preprocessing_state['split_succeeded'] = False
         
-        # Step 3: Trim leading pages if requested
-        if trim_leading:
-            trimmed_pdf, trimmed = self._prompt_trim_leading_pages_for_attachment(current_pdf)
-            if trimmed:
+        # Step 3: Trim pages — silent re-apply when trim_pages is set; else prompt if requested
+        pages_to_drop: List[int] = list(trim_pages) if trim_pages else []
+        if pages_to_drop:
+            try:
+                import fitz
+                doc = fitz.open(str(current_pdf))
+                page_count = len(doc)
+                doc.close()
+            except Exception:
+                page_count = 0
+            valid = filter_trim_pages_to_count(pages_to_drop, page_count) if page_count else []
+            dropped = sorted(set(pages_to_drop) - set(valid))
+            if dropped:
+                print(
+                    f"⚠️  Trim pages out of range after reprocess "
+                    f"(PDF now has {page_count} page(s)); dropped: {format_page_list(dropped)}"
+                )
+            if valid:
+                print(f"ℹ️  Re-applying trim: drop pages {format_page_list(valid)}")
+                trimmed_pdf = self._drop_pdf_pages(current_pdf, valid)
+                if trimmed_pdf:
+                    current_pdf = trimmed_pdf
+                    preprocessing_state['trim_pages'] = valid
+                    preprocessing_state['trim_leading'] = True
+                    self.logger.debug(f"Trim pages applied: {format_page_list(valid)}")
+                else:
+                    print("⚠️  Failed to apply stored trim; continuing without trim")
+                    preprocessing_state['trim_pages'] = []
+                    preprocessing_state['trim_leading'] = False
+            else:
+                preprocessing_state['trim_pages'] = []
+                preprocessing_state['trim_leading'] = False
+        elif trim_leading:
+            trimmed_pdf, applied_pages = self._prompt_trim_pages_for_attachment(current_pdf)
+            if applied_pages:
                 current_pdf = trimmed_pdf
+                preprocessing_state['trim_pages'] = list(applied_pages)
                 preprocessing_state['trim_leading'] = True
-                self.logger.debug(f"Leading pages trimmed: {trimmed_pdf.name}")
+                self.logger.debug(f"Trim pages applied: {format_page_list(applied_pages)}")
         
         return current_pdf, preprocessing_state
     
@@ -6622,10 +6971,11 @@ class PaperProcessorDaemon:
         - Accept and proceed
         - Drop border removal
         - Drop split
-        - Improve split (gutter detection + border removal) when currently using fast 50/50
+        - Improve border detection and split when currently using fast 50/50
         - Use 50/50 split instead
         - Drop trimming
-        - Cancel this scan
+        - Restart this scan from the beginning
+        - Next file (leave this scan in the watch folder)
         - Quit to manual review
         
         Args:
@@ -6634,7 +6984,9 @@ class PaperProcessorDaemon:
             preprocessing_state: Dict with keys: border_removal, split_method, trim_leading
         
         Returns:
-            Tuple of (final_pdf_path, final_preprocessing_state) or (None, {}) if user quits
+            Tuple of (final_pdf_path, final_preprocessing_state) or (None, state)
+            when the user restarts (`back`), skips to the next file (`next`), or
+            quits to manual review (`quit`).
         """
         last_previewed_pdf: Optional[Path] = None
         while True:
@@ -6679,7 +7031,13 @@ class PaperProcessorDaemon:
             else:
                 split_status = "✗ Not applied"
             
-            trim_status = "✓ Applied" if preprocessing_state.get('trim_leading', False) else "✗ Not applied"
+            trim_pages = preprocessing_state.get('trim_pages') or []
+            if preprocessing_state.get('trim_leading', False) and trim_pages:
+                trim_status = f"✓ Applied (pages {format_page_list(trim_pages)})"
+            elif preprocessing_state.get('trim_leading', False):
+                trim_status = "✓ Applied"
+            else:
+                trim_status = "✗ Not applied"
             
             print(f"  - Border removal: {border_status}")
             print(f"  - Split: {split_status}")
@@ -6702,7 +7060,7 @@ class PaperProcessorDaemon:
             if preprocessing_state.get('split_method', 'none') == '50-50':
                 option_num += 1
                 option_map[option_num] = 'improve_split'
-                print(Colors.colorize(f"  [{option_num}] Improve split (gutter detection + border removal)", ColorScheme.LIST))
+                print(Colors.colorize(f"  [{option_num}] Improve border detection and split", ColorScheme.LIST))
             
             if preprocessing_state.get('split_method', 'none') != 'none':
                 option_num += 1
@@ -6714,11 +7072,14 @@ class PaperProcessorDaemon:
                 option_map[option_num] = 'use_5050'
                 print(Colors.colorize(f"  [{option_num}] Use 50/50 split instead", ColorScheme.LIST))
             
-            # Show "Add trimming" if not applied, "Drop trimming" if applied
+            # Show "Add trimming" if not applied; "Drop" + "Add more" if applied
             if preprocessing_state.get('trim_leading', False):
                 option_num += 1
                 option_map[option_num] = 'drop_trim'
                 print(Colors.colorize(f"  [{option_num}] Drop trimming", ColorScheme.LIST))
+                option_num += 1
+                option_map[option_num] = 'add_more_trim'
+                print(Colors.colorize(f"  [{option_num}] Add more pages to trim", ColorScheme.LIST))
             else:
                 option_num += 1
                 option_map[option_num] = 'add_trim'
@@ -6740,7 +7101,8 @@ class PaperProcessorDaemon:
             option_map[option_num] = 'separate_documents'
             print(Colors.colorize(f"  [{option_num}] Separate this PDF into files (two or more papers)", ColorScheme.LIST))
             
-            print(Colors.colorize("  [z] Cancel this scan", ColorScheme.LIST))
+            print(Colors.colorize("  [z] Restart this scan from the beginning", ColorScheme.LIST))
+            print(Colors.colorize("  [n] Next file — leave this scan in the watch folder", ColorScheme.LIST))
             print(Colors.colorize("  [q] Quit - move to manual review", ColorScheme.LIST))
             print()
             
@@ -6769,8 +7131,9 @@ class PaperProcessorDaemon:
                             original_pdf,
                             border_removal=False,
                             split_method=new_state.get('split_method', 'auto'),
-                            trim_leading=new_state.get('trim_leading', True),
+                            trim_leading=False,
                             manual_split_ratio=new_state.get('manual_split_ratio'),
+                            trim_pages=new_state.get('trim_pages') or None,
                         )
                         preprocessing_state = new_state
                         last_previewed_pdf = None
@@ -6779,12 +7142,14 @@ class PaperProcessorDaemon:
                     elif action == 'improve_split':
                         # Rerun with gutter detection and border removal (slower, higher accuracy).
                         new_state = preprocessing_state.copy()
-                        print("\n🔄 Improving split (gutter detection + border removal)...")
+                        print("\n🔄 Improving border detection and split...")
                         processed_pdf, new_state = self._preprocess_pdf_with_options(
                             original_pdf,
                             border_removal=True,
                             split_method='auto',
-                            trim_leading=new_state.get('trim_leading', True)
+                            trim_leading=False,
+                            trim_pages=new_state.get('trim_pages') or None,
+                            manual_split_ratio=new_state.get('manual_split_ratio'),
                         )
                         preprocessing_state = new_state
                         last_previewed_pdf = None
@@ -6799,7 +7164,8 @@ class PaperProcessorDaemon:
                             original_pdf,
                             border_removal=new_state.get('border_removal', True),
                             split_method='none',
-                            trim_leading=new_state.get('trim_leading', True)
+                            trim_leading=False,
+                            trim_pages=new_state.get('trim_pages') or None,
                         )
                         preprocessing_state = new_state
                         last_previewed_pdf = None
@@ -6814,7 +7180,8 @@ class PaperProcessorDaemon:
                             original_pdf,
                             border_removal=new_state.get('border_removal', True),
                             split_method='50-50',
-                            trim_leading=new_state.get('trim_leading', True)
+                            trim_leading=False,
+                            trim_pages=new_state.get('trim_pages') or None,
                         )
                         preprocessing_state = new_state
                         last_previewed_pdf = None
@@ -6831,15 +7198,15 @@ class PaperProcessorDaemon:
                             split_method=new_state.get('split_method', 'auto'),
                             trim_leading=False,
                             manual_split_ratio=new_state.get('manual_split_ratio'),
+                            trim_pages=None,
                         )
                         preprocessing_state = new_state
                         last_previewed_pdf = None
                         # Continue loop to show preview again
                     
                     elif action == 'add_trim':
-                        # Add trimming
+                        # Add trimming (prompt; do not forward existing list)
                         new_state = preprocessing_state.copy()
-                        new_state['trim_leading'] = True
                         print("\n🔄 Restarting preprocessing with trimming...")
                         processed_pdf, new_state = self._preprocess_pdf_with_options(
                             original_pdf,
@@ -6847,10 +7214,29 @@ class PaperProcessorDaemon:
                             split_method=new_state.get('split_method', 'auto'),
                             trim_leading=True,
                             manual_split_ratio=new_state.get('manual_split_ratio'),
+                            trim_pages=None,
                         )
                         preprocessing_state = new_state
                         last_previewed_pdf = None
                         # Continue loop to show preview again
+                    
+                    elif action == 'add_more_trim':
+                        unioned = self._prompt_add_more_trim_pages(
+                            Path(processed_pdf),
+                            list(preprocessing_state.get('trim_pages') or []),
+                        )
+                        if unioned is not None:
+                            print("\n🔄 Restarting preprocessing with updated trim...")
+                            processed_pdf, preprocessing_state = self._preprocess_pdf_with_options(
+                                original_pdf,
+                                border_removal=preprocessing_state.get('border_removal', False),
+                                split_method=preprocessing_state.get('split_method', 'none'),
+                                trim_leading=False,
+                                manual_split_ratio=preprocessing_state.get('manual_split_ratio'),
+                                trim_pages=unioned,
+                            )
+                            last_previewed_pdf = None
+                        # else: cancelled — stay on preview
                     
                     elif action == 'manual_split':
                         # Prompt for ratio, then restart full pipeline from original
@@ -6880,8 +7266,9 @@ class PaperProcessorDaemon:
                                     original_pdf,
                                     border_removal=preprocessing_state.get('border_removal', False),
                                     split_method='manual',
-                                    trim_leading=preprocessing_state.get('trim_leading', False),
+                                    trim_leading=False,
                                     manual_split_ratio=ratio,
+                                    trim_pages=preprocessing_state.get('trim_pages') or None,
                                 )
                                 last_previewed_pdf = None
                                 break
@@ -6915,8 +7302,12 @@ class PaperProcessorDaemon:
             except ValueError:
                 # Not a number, check for letter choices
                 if choice == 'z':
-                    # Cancel this scan (caller should handle restart/cancel)
+                    # Restart this scan from the beginning
                     return None, {'back': True}
+
+                elif choice == 'n':
+                    # Leave this scan in the watch folder; continue with next queued file
+                    return None, {'next': True}
                 
                 elif choice == 'q':
                     # Quit to manual review
@@ -7052,12 +7443,21 @@ class PaperProcessorDaemon:
                 )
                 return None
             
-            # Get page width from first page
+            # Get page width from first landscape page (portrait covers skew 30-70% checks)
             doc = fitz.open(str(pdf_path))
             if len(doc) == 0:
                 doc.close()
                 return None
-            page_width = doc[0].rect.width
+            page_width = None
+            for i in range(len(doc)):
+                r = doc[i].rect
+                if self._is_landscape_page(r.width, r.height):
+                    page_width = r.width
+                    break
+            if page_width is None:
+                self.logger.debug("No landscape pages for gutter detection")
+                doc.close()
+                return None
             
             # Process each page: check individual validations, check agreement, final safety check
             valid_gutter_positions = []
@@ -7066,6 +7466,13 @@ class PaperProcessorDaemon:
             
             for page_num in range(len(edge_results)):
                 if page_num >= len(doc):
+                    continue
+
+                page = doc[page_num]
+                if not self._is_landscape_page(page.rect.width, page.rect.height):
+                    self.logger.debug(
+                        f"Page {page_num + 1} is portrait - skipping gutter detection"
+                    )
                     continue
                 
                 # Unpack edge detection results: (left_box, right_box, gutter_x_pts, is_valid, validation_errors, left_col_right_px, right_col_left_px, edge_mode)
@@ -7385,12 +7792,11 @@ class PaperProcessorDaemon:
     def _save_preprocessed_pdf(self, doc, out_path: Path) -> None:
         """Save a PyMuPDF document to a preprocessed temp path, overwriting safely on Windows.
 
-        Saves to a sibling .tmp.pdf file then atomically replaces the target so Sumatra
-        (or other viewers) do not block in-place overwrites.
+        Saves to a sibling .tmp.pdf file then replaces the target. Tabs are closed
+        only when that replace is blocked by a file lock, so an open scan is not
+        dismissed just because a previous preprocessed file is still on disk.
         """
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        if out_path.exists():
-            self._close_pdf_viewer()
 
         tmp_path = out_path.with_suffix('.tmp.pdf')
         try:
@@ -7408,9 +7814,17 @@ class PaperProcessorDaemon:
                 except OSError:
                     pass
             raise
+
+    @staticmethod
+    def _is_landscape_page(width: float, height: float) -> bool:
+        """True when page is wider than tall (two-up candidate). Square counts as portrait."""
+        return width > height
     
     def _split_with_custom_gutter(self, pdf_path: Path, gutter_x: float, gutter_x_per_page: Optional[List[float]] = None) -> Tuple[Optional[Path], Optional[str]]:
         """Split a two-up PDF at a custom X coordinate using PyMuPDF.
+
+        Portrait pages (width <= height) are copied through unchanged. Only landscape
+        pages are split left/right.
         
         Args:
             pdf_path: Path to input PDF
@@ -7439,6 +7853,8 @@ class PaperProcessorDaemon:
             new_doc = fitz.open()
             
             pages_created = 0
+            portrait_kept = 0
+            landscape_split = 0
             stage = "start"
             current_page_num = None
             doc_len = len(doc)
@@ -7470,6 +7886,17 @@ class PaperProcessorDaemon:
                 page_rect = page.rect
                 page_width = page_rect.width
                 page_height = page_rect.height
+
+                # Portrait / square: copy through unchanged (covers, chapter starts, etc.)
+                if not self._is_landscape_page(page_width, page_height):
+                    stage = "copy_portrait"
+                    new_doc.insert_pdf(doc, from_page=page_num, to_page=page_num)
+                    pages_created += 1
+                    portrait_kept += 1
+                    self.logger.debug(
+                        f"Page {page_num + 1} portrait ({page_width:.1f}x{page_height:.1f}) - kept unsplit"
+                    )
+                    continue
                 
                 # Use per-page gutter if available, otherwise use single gutter_x
                 if gutter_x_per_page and page_num < len(gutter_x_per_page):
@@ -7590,6 +8017,7 @@ class PaperProcessorDaemon:
                         new_doc.close()
                         return None, error_msg
                 pages_created += 2
+                landscape_split += 1
                 
                 # Diagnostic logging: Check content immediately after creation
                 stage = "post_split_diagnostics"
@@ -7640,19 +8068,14 @@ class PaperProcessorDaemon:
                     pass
                 
             
-            # Check if we have the expected number of pages (2 per original)
-            expected_pages = len(doc) * 2
+            # Expected: 1 output page per portrait source, 2 per landscape source
+            expected_pages = portrait_kept + landscape_split * 2
             actual_pages = len(new_doc)
             
-            
-            # Empty page detection removed: A clean split should produce exactly 2 pages per original page.
-            # If a page is empty, that indicates a bug in gutter detection or split logic, not a valid edge case.
-            # We'll rely on diagnostic logging to identify and fix root causes instead of masking the problem.
-            
-            # Legacy cleanup for 3-page pattern (if somehow we have extra pages)
-            if actual_pages > expected_pages:
-                # We have extra pages - remove every 3rd page starting from index 1
-                # (assuming pattern: left, gutter, right, left, gutter, right, ...)
+            # Legacy cleanup for 3-page pattern (only when every source page was landscape
+            # and we somehow got one extra middle page per original). Skip when mixed
+            # portrait/landscape so 1+2+1… output is not treated as an error.
+            if portrait_kept == 0 and actual_pages > expected_pages:
                 extra_pages = actual_pages - expected_pages
                 if extra_pages == len(doc):  # One extra per original
                     pages_to_remove_legacy = []
@@ -7678,7 +8101,11 @@ class PaperProcessorDaemon:
             new_doc.close()
             doc.close()
             
-            self.logger.info(f"Split PDF created with custom gutter: {out_path.name}")
+            self.logger.info(
+                f"Split PDF created with custom gutter: {out_path.name} "
+                f"(landscape_split={landscape_split}, portrait_kept={portrait_kept}, "
+                f"output_pages={pages_created})"
+            )
             return out_path, None
             
         except Exception as e:
@@ -8227,142 +8654,279 @@ class PaperProcessorDaemon:
                     pass  # Ignore errors during cleanup
             return None
     
-    def _prompt_trim_leading_pages_for_attachment(self, pdf_path: Path) -> Tuple[Path, bool]:
-        """Prompt user to optionally trim leading or trailing pages before attachment.
-        
-        Supports both positive numbers (trim from start) and negative numbers (trim from end).
-        Example: "3" trims first 3 pages, "-2" trims last 2 pages.
+    def _drop_pdf_pages(self, pdf_path: Path, pages_1based: List[int]) -> Optional[Path]:
+        """Create a temporary PDF with the given 1-based pages removed.
         
         Args:
-            pdf_path: Current working PDF path (after any splitting)
+            pdf_path: Source PDF
+            pages_1based: Sorted unique 1-based page numbers to drop
         
         Returns:
-            Tuple of (path_to_use, trimmed_flag). If trimmed_flag is True, path_to_use
-            points to a temporary PDF with pages trimmed.
+            Path to new PDF, or None on failure / empty keep set
+        """
+        if not pages_1based:
+            return pdf_path
+        if not pdf_path.exists():
+            return None
+        
+        try:
+            import fitz
+        except ImportError:
+            self.logger.error("PyMuPDF (fitz) not available - cannot drop pages")
+            return None
+        
+        doc = None
+        new_doc = None
+        try:
+            doc = fitz.open(str(pdf_path))
+            total = len(doc)
+            drop_set = {int(p) for p in pages_1based if 1 <= int(p) <= total}
+            if not drop_set:
+                doc.close()
+                return pdf_path
+            keep = [i for i in range(total) if (i + 1) not in drop_set]
+            if not keep:
+                self.logger.warning("Cannot drop all pages")
+                doc.close()
+                return None
+            
+            new_doc = fitz.open()
+            for page_num in keep:
+                page = doc[page_num]
+                new_page = new_doc.new_page(width=page.rect.width, height=page.rect.height)
+                new_page.show_pdf_page(new_page.rect, doc, page_num)
+            
+            import tempfile
+            temp_dir = Path(tempfile.gettempdir()) / 'pdf_splits'
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            label = format_page_list(sorted(drop_set)).replace(" ", "").replace(",", "_")
+            out_path = (
+                temp_dir
+                / f"PREPROCESSED_{self._stem_for_preprocessed_artifacts(pdf_path)}_drop_{label}.pdf"
+            )
+            self._save_preprocessed_pdf(new_doc, out_path)
+            new_doc.close()
+            doc.close()
+            self.logger.info(
+                f"Dropped pages {format_page_list(sorted(drop_set))}: {out_path.name}"
+            )
+            print(f"✅ Trimmed pages {format_page_list(sorted(drop_set))} for Zotero attachment")
+            return out_path
+        except Exception as e:
+            self.logger.error(f"Failed to drop pages: {e}")
+            if new_doc is not None:
+                try:
+                    new_doc.close()
+                except Exception:
+                    pass
+            if doc is not None:
+                try:
+                    doc.close()
+                except Exception:
+                    pass
+            return None
+    
+    def _prompt_trim_pages_for_attachment(self, pdf_path: Path) -> Tuple[Path, List[int]]:
+        """Prompt user for pages to drop (1-based indices / ranges / end).
+        
+        Returns:
+            (path_to_use, list of 1-based pages dropped). Empty list means no trim.
         """
         if not pdf_path.exists():
-            return pdf_path, False
+            return pdf_path, []
+        
+        try:
+            import fitz
+            doc = fitz.open(str(pdf_path))
+            total_pages = len(doc)
+            doc.close()
+        except Exception:
+            print("⚠️  Could not read PDF to get page count.")
+            return pdf_path, []
+        
+        if total_pages < 2:
+            print("ℹ️  PDF has fewer than 2 pages — nothing to trim.")
+            return pdf_path, []
+
+        # Split save may have closed tabs to unlock an older preprocessed file.
+        self._open_pdf_in_viewer(pdf_path)
         
         print("\n" + "=" * 70)
         print(Colors.colorize("OPTIONAL: TRIM PAGES", ColorScheme.PAGE_TITLE))
         print("=" * 70)
-        print(Colors.colorize("Press Enter to keep the PDF exactly as it is.", ColorScheme.ACTION))
-        print(Colors.colorize("Enter a positive number to drop that many leading pages (e.g., '3' = drop first 3 pages).", ColorScheme.ACTION))
-        print(Colors.colorize("Enter a negative number to drop that many trailing pages (e.g., '-2' = drop last 2 pages).", ColorScheme.ACTION))
-        print(Colors.colorize("We'll show you a preview of the trimmed PDF before anything is changed.", ColorScheme.ACTION))
+        print(Colors.colorize(
+            "Enter page numbers to drop (1-based), comma-separated.",
+            ColorScheme.ACTION,
+        ))
+        print(Colors.colorize(
+            "Examples: 1  |  1-3  |  1, 4-5, 11, 13  |  end  |  -1 (last page)",
+            ColorScheme.ACTION,
+        ))
+        print(Colors.colorize(
+            "Press Enter to keep the PDF exactly as it is.",
+            ColorScheme.ACTION,
+        ))
         print("=" * 70)
         
-        # Small delay to ensure user sees the prompt and any previous input is cleared
         time.sleep(0.5)
         
         while True:
             try:
-                # Choice-ish numeric prompt: keep timeout (safe default = keep pages).
                 response = self._input_with_timeout(
-                    "Trim pages? [Enter=keep all / number=pages to drop from start / -number=pages to drop from end]: ",
+                    "Trim pages? [Enter=keep all / page list]: ",
                     default="",
                     clear_buffered=True,
                 )
                 if response is None:
                     print("\n❌ Trim cancelled - keeping all pages")
-                    return pdf_path, False
+                    return pdf_path, []
                 response = response.strip().lower()
             except (KeyboardInterrupt, EOFError):
                 print("\n❌ Trim cancelled - keeping all pages")
-                return pdf_path, False
+                return pdf_path, []
             
             if response in ("", "0", "n", "no"):
                 print("ℹ️  Keeping all pages.")
-                return pdf_path, False
+                return pdf_path, []
             
-            # Check if it's a valid number (positive or negative)
             try:
-                pages_to_drop = int(response)
-            except ValueError:
-                print_unacceptable_input()
+                pages_to_drop = parse_page_spec(response, total_pages)
+            except TrimPageSpecError as e:
+                print(f"⚠️  {e}")
                 continue
             
-            if pages_to_drop == 0:
+            if not pages_to_drop:
                 print("ℹ️  Keeping all pages.")
-                return pdf_path, False
+                return pdf_path, []
             
-            # Get total pages for validation
+            # Preview: first remaining page after drop
+            remaining = [i for i in range(1, total_pages + 1) if i not in set(pages_to_drop)]
+            first_keep_0 = remaining[0] - 1
+            preview_text, _ = self._extract_page_preview_text(pdf_path, first_keep_0)
+            print(f"\nWill drop pages: {format_page_list(pages_to_drop)}")
+            print("The first page in your new PDF will start with:")
+            if preview_text:
+                print(f'  "{preview_text}"')
+            else:
+                print("  [No text detected on that page]")
+            print()
+            
             try:
-                import fitz  # PyMuPDF
-                doc = fitz.open(pdf_path)
-                total_pages = len(doc)
-                doc.close()
-            except Exception:
-                print("⚠️  Could not read PDF to get page count.")
+                confirm = input(
+                    f"Type 'trim' to drop pages {format_page_list(pages_to_drop)}, "
+                    "or press Enter to keep everything: "
+                ).strip().lower()
+            except (KeyboardInterrupt, EOFError):
+                print("\n❌ Trim cancelled - keeping all pages")
+                return pdf_path, []
+            
+            if confirm != "trim":
+                print("ℹ️  Keeping all pages.")
+                return pdf_path, []
+            
+            trimmed_pdf = self._drop_pdf_pages(pdf_path, pages_to_drop)
+            if not trimmed_pdf:
+                print("⚠️  Failed to create trimmed PDF. Keeping original pages.")
+                return pdf_path, []
+            
+            self.logger.info(
+                f"Trimmed pages {format_page_list(pages_to_drop)} before attachment: "
+                f"{trimmed_pdf.name}"
+            )
+            return trimmed_pdf, pages_to_drop
+    
+    def _prompt_trim_leading_pages_for_attachment(self, pdf_path: Path) -> Tuple[Path, bool]:
+        """Backward-compatible wrapper: returns (path, trimmed_flag)."""
+        path, pages = self._prompt_trim_pages_for_attachment(pdf_path)
+        return path, bool(pages)
+    
+    def _prompt_add_more_trim_pages(
+        self,
+        current_pdf: Path,
+        existing_trim_pages: List[int],
+    ) -> Optional[List[int]]:
+        """Prompt for extra pages of the current (already trimmed) view.
+        
+        Returns the full unioned source-page list, or None if cancelled / no change.
+        """
+        if not current_pdf.exists():
+            return None
+        try:
+            import fitz
+            doc = fitz.open(str(current_pdf))
+            current_count = len(doc)
+            doc.close()
+        except Exception:
+            print("⚠️  Could not read PDF to get page count.")
+            return None
+        
+        existing = sorted(set(int(p) for p in existing_trim_pages))
+        source_count = current_count + len(existing)
+        
+        print("\n" + "=" * 70)
+        print(Colors.colorize("ADD MORE PAGES TO TRIM", ColorScheme.PAGE_TITLE))
+        print("=" * 70)
+        print(Colors.colorize(
+            f"Currently dropping source pages: {format_page_list(existing) or '(none)'}",
+            ColorScheme.ACTION,
+        ))
+        print(Colors.colorize(
+            f"Enter page numbers of the CURRENT preview ({current_count} pages).",
+            ColorScheme.ACTION,
+        ))
+        print(Colors.colorize(
+            "Examples: end  |  -1  |  2, 5-6",
+            ColorScheme.ACTION,
+        ))
+        print(Colors.colorize("Press Enter to cancel (keep existing trim).", ColorScheme.ACTION))
+        print("=" * 70)
+        
+        while True:
+            try:
+                response = self._input_with_timeout(
+                    "Extra pages to drop? [Enter=cancel / page list]: ",
+                    default="",
+                    clear_buffered=True,
+                )
+                if response is None:
+                    print("ℹ️  Keeping existing trim.")
+                    return None
+                response = response.strip().lower()
+            except (KeyboardInterrupt, EOFError):
+                print("ℹ️  Keeping existing trim.")
+                return None
+            
+            if response in ("", "0", "n", "no", "c"):
+                print("ℹ️  Keeping existing trim.")
+                return None
+            
+            try:
+                view_pages = parse_page_spec(response, current_count)
+                if not view_pages:
+                    print("ℹ️  Keeping existing trim.")
+                    return None
+                mapped = map_current_view_to_source(view_pages, existing, source_count)
+            except TrimPageSpecError as e:
+                print(f"⚠️  {e}")
                 continue
             
-            # Handle negative numbers (trim from end)
-            if pages_to_drop < 0:
-                pages_to_drop_abs = abs(pages_to_drop)
-                if pages_to_drop_abs >= total_pages:
-                    print(f"⚠️  This PDF has {total_pages} page(s); you cannot drop {pages_to_drop_abs} trailing pages.")
-                    continue
-                
-                # Show preview of last page that will remain
-                preview_text = self._extract_trailing_preview_text(pdf_path, pages_to_drop_abs)
-                print(f"\nThe last page in your new PDF (page {total_pages - pages_to_drop_abs}) will end with:")
-                if preview_text:
-                    print(f'  "...{preview_text}"')
-                else:
-                    print("  [No text detected on that page]")
-                print()
-                
-                try:
-                    confirm = input(f"Type 'trim' to drop the last {pages_to_drop_abs} page(s), or press Enter to keep everything: ").strip().lower()
-                except (KeyboardInterrupt, EOFError):
-                    print("\n❌ Trim cancelled - keeping all pages")
-                    return pdf_path, False
-                
-                if confirm != "trim":
-                    print("ℹ️  Keeping all pages.")
-                    return pdf_path, False
-                
-                trimmed_pdf = self._create_pdf_without_trailing_pages(pdf_path, pages_to_drop_abs)
-                if not trimmed_pdf:
-                    print("⚠️  Failed to create trimmed PDF. Keeping original pages.")
-                    return pdf_path, False
-                
-                print(f"✅ Trimmed last {pages_to_drop_abs} page(s) for Zotero attachment")
-                self.logger.info(f"Trimmed last {pages_to_drop_abs} page(s) before attachment: {trimmed_pdf.name}")
-                return trimmed_pdf, True
+            unioned = union_trim_pages(existing, mapped)
+            if len(unioned) >= source_count:
+                print("⚠️  That would drop every page; leave at least one.")
+                continue
             
-            # Handle positive numbers (trim from start)
-            else:
-                if pages_to_drop >= total_pages:
-                    print(f"⚠️  This PDF has {total_pages} page(s); you cannot drop {pages_to_drop} leading pages.")
-                    continue
-                
-                preview_text, _ = self._extract_page_preview_text(pdf_path, pages_to_drop)
-                print("\nThe first page in your new PDF will start with:")
-                if preview_text:
-                    print(f'  "{preview_text}"')
-                else:
-                    print("  [No text detected on that page]")
-                print()
-                
-                try:
-                    confirm = input(f"Type 'trim' to drop the first {pages_to_drop} page(s), or press Enter to keep everything: ").strip().lower()
-                except (KeyboardInterrupt, EOFError):
-                    print("\n❌ Trim cancelled - keeping all pages")
-                    return pdf_path, False
-                
-                if confirm != "trim":
-                    print("ℹ️  Keeping all pages.")
-                    return pdf_path, False
-                
-                trimmed_pdf = self._create_pdf_from_page_offset(pdf_path, pages_to_drop)
-                if not trimmed_pdf:
-                    print("⚠️  Failed to create trimmed PDF. Keeping original pages.")
-                    return pdf_path, False
-                
-                print(f"✅ Trimmed first {pages_to_drop} page(s) for Zotero attachment")
-                self.logger.info(f"Trimmed first {pages_to_drop} page(s) before attachment: {trimmed_pdf.name}")
-                return trimmed_pdf, True
+            print(f"Will drop source pages: {format_page_list(unioned)}")
+            try:
+                confirm = input(
+                    f"Type 'trim' to apply, or press Enter to cancel: "
+                ).strip().lower()
+            except (KeyboardInterrupt, EOFError):
+                print("ℹ️  Keeping existing trim.")
+                return None
+            if confirm != "trim":
+                print("ℹ️  Keeping existing trim.")
+                return None
+            return unioned
     
     def _delete_first_page_from_pdf(self, pdf_path: Path) -> Optional[Path]:
         """Delete the first page from a PDF and return path to the modified file.
@@ -8575,13 +9139,12 @@ class PaperProcessorDaemon:
         self.logger.info(f"Publications: {self.publications_dir}")
         self.logger.info("="*60)
         
-        # Position terminal window on right half of screen using Windows Snap
-        # Wait for terminal window to be ready
-        time.sleep(2.0)  # Give terminal window time to be fully ready
+        # One-time layout: terminal right, owned Sumatra left, focus back to terminal
+        time.sleep(2.0)
         self._position_terminal_window()
-        
-        # Note: Removed second positioning call to prevent window jumping
-        # If positioning fails, it will be retried when PDF viewer opens
+        self._ensure_owned_sumatra()
+        self._return_focus_to_terminal()
+        self._open_web_zotero_library()
         
         # Process existing files in the directory
         self.process_existing_files()
@@ -8684,22 +9247,18 @@ class PaperProcessorDaemon:
         return f"{count} new {noun} queued while finishing the current interaction"
     
     def _open_pdf_in_viewer(self, pdf_path: Path) -> bool:
-        """Open PDF in default system viewer (non-blocking) and position window.
-        
-        Args:
-            pdf_path: Path to PDF file
-            
-        Returns:
-            True if opened successfully, False otherwise
+        """Open PDF in the daemon-owned viewer (non-blocking).
+
+        On Windows, uses a single SumatraPDF instance isolated via -appdata.
+        Later opens only send a quiet DDE Open (no raise / no focus steal).
         """
         try:
-            # Non-Windows (e.g., WSL/Linux): avoid calling Windows executables directly
             if sys.platform != 'win32':
-                # Try to convert WSL path to Windows path for wslview integration
                 windows_path = self._to_windows_path(pdf_path)
-                is_valid_windows_path = windows_path and ((":\\" in windows_path or ":/" in windows_path) or windows_path.startswith('\\\\'))
+                is_valid_windows_path = windows_path and (
+                    (":\\" in windows_path or ":/" in windows_path) or windows_path.startswith('\\\\')
+                )
                 if is_valid_windows_path:
-                    # Preferred path: use wslview if available to open in Windows from WSL
                     try:
                         self.logger.info(f"Opening PDF in viewer via wslview: {windows_path}")
                         proc = subprocess.Popen(
@@ -8715,7 +9274,6 @@ class PaperProcessorDaemon:
                     except Exception as e:
                         self.logger.warning(f"Failed to open PDF with wslview: {e}")
 
-                # Fallback: xdg-open with WSL path (Linux viewer if path is accessible)
                 try:
                     wsl_path_str = str(pdf_path)
                     if not (wsl_path_str.startswith('\\\\') or (':\\' in wsl_path_str or ':/' in wsl_path_str)):
@@ -8735,169 +9293,366 @@ class PaperProcessorDaemon:
 
                 self.logger.warning(f"Could not open PDF in viewer on non-Windows platform: {pdf_path}")
                 return False
-            else:
-                # Windows: ensure we're on the correct desktop before opening
-                # Bring terminal to foreground first to ensure PDF opens on same desktop
-                # This switches to the terminal's virtual desktop before opening PDF
-                if hasattr(self, '_terminal_window_handle') and self._terminal_window_handle:
-                    try:
-                        ps_script = f'''
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class Win32 {{
-    [DllImport("user32.dll")]
-    public static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")]
-    public static extern bool IsWindowVisible(IntPtr hWnd);
-    [DllImport("user32.dll")]
-    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-}}
-"@
-$terminalHwnd = [IntPtr]{self._terminal_window_handle}
-if ([Win32]::IsWindowVisible($terminalHwnd)) {{
-    # Restore window if minimized, then bring to foreground
-    [Win32]::ShowWindow($terminalHwnd, 9)  # SW_RESTORE = 9
-    Start-Sleep -Milliseconds 100
-    [Win32]::SetForegroundWindow($terminalHwnd)
-    # Wait longer to ensure virtual desktop switch completes
-    Start-Sleep -Milliseconds 500
-}}
-'''
-                        subprocess.run(['powershell.exe', '-ExecutionPolicy', 'Bypass', '-Command', ps_script],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
-                    except Exception as e:
-                        self.logger.debug(f"Could not bring terminal to foreground before opening PDF: {e}")
-                
-                # Windows: use startfile (non-blocking)
-                self.logger.info(f"Opening PDF in viewer: {pdf_path}")
-                os.startfile(str(pdf_path))
-                
-                # Wait a moment for window to open, then position it
-                time.sleep(1.5)  # Slightly longer wait to ensure window is fully created
-                self._position_pdf_window(pdf_path)
-                self.logger.info("PDF viewer opened successfully")
+
+            if not Path(pdf_path).is_file():
+                self.logger.warning(f"Cannot open PDF in viewer; file not found: {pdf_path}")
+                return False
+
+            if not self._ensure_owned_sumatra():
+                self.logger.warning("Owned SumatraPDF is not available")
+                return False
+
+            open_target = str(pdf_path)
+            escaped = open_target.replace('\\', '\\\\').replace('"', '\\"')
+            dde = f'[Open("{escaped}",0,0,0)]'
+            if self._send_owned_sumatra_dde(dde):
+                self.logger.info(f"Opened PDF in owned Sumatra: {pdf_path.name}")
                 return True
-                
+            self.logger.warning(f"Failed to open PDF in owned Sumatra: {pdf_path}")
+            return False
         except Exception as e:
             self.logger.error(f"Could not open PDF in viewer: {e}")
             return False
-        
-        self.logger.warning("All methods to open PDF viewer failed")
-        return False
+
+    def _sumatra_appdata_dir(self) -> Path:
+        """Private Sumatra profile so the daemon never hijacks the user's instance."""
+        base = os.environ.get('LOCALAPPDATA') or str(Path.home() / 'AppData' / 'Local')
+        path = Path(base) / 'research-tools' / 'sumatra-daemon'
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _sumatra_exe(self) -> Optional[str]:
+        """Resolve SumatraPDF.exe from config or PATH."""
+        configured = ""
+        try:
+            configured = self.config.get("PDF_VIEWER", "sumatra_exe", fallback="").strip().strip('"')
+        except Exception:
+            configured = ""
+        if configured and Path(configured).is_file():
+            return configured
+        found = shutil.which("SumatraPDF.exe") or shutil.which("SumatraPDF")
+        return found
+
+    def _owned_sumatra_alive(self) -> bool:
+        pid = getattr(self, '_owned_sumatra_pid', None)
+        if not pid:
+            return False
+        try:
+            result = subprocess.run(
+                ['powershell.exe', '-NoProfile', '-Command',
+                 f'if (Get-Process -Id {int(pid)} -ErrorAction SilentlyContinue) {{ "ALIVE" }} else {{ "DEAD" }}'],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                text=True,
+            )
+            return bool(result.stdout and "ALIVE" in result.stdout)
+        except Exception:
+            return False
+
+    def _send_owned_sumatra_dde(self, dde_cmd: str) -> bool:
+        """Send a DDE command to the daemon-owned Sumatra (-appdata) instance.
+
+        Sumatra's ``-dde`` flag calls FindWindow on the shared frame class, so the
+        command lands in whichever Sumatra is first (often the normal one). Post
+        WM_COPYDATA to the frame that belongs to the owned PID instead.
+        """
+        cmd = (dde_cmd or "").strip()
+        if not cmd:
+            return False
+        hwnd = self._wait_for_owned_sumatra_hwnd(timeout_s=2.0)
+        if not hwnd:
+            self.logger.debug("Owned Sumatra frame not found for DDE")
+            return False
+        return self._post_sumatra_dde(hwnd, cmd)
+
+    def _post_sumatra_dde(self, hwnd: int, dde_cmd: str) -> bool:
+        """Deliver a DDE command string to one Sumatra frame (kCopyDataDdeW)."""
+        if sys.platform != 'win32' or not hwnd or not dde_cmd:
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class COPYDATASTRUCT(ctypes.Structure):
+                _fields_ = [
+                    ("dwData", ctypes.c_size_t),
+                    ("cbData", wintypes.DWORD),
+                    ("lpData", ctypes.c_void_p),
+                ]
+
+            user32 = ctypes.windll.user32
+            user32.SendMessageTimeoutW.argtypes = [
+                wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_void_p,
+                wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+            ]
+            user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+
+            buf = ctypes.create_unicode_buffer(dde_cmd)
+            cds = COPYDATASTRUCT()
+            cds.dwData = 0x44646557  # 'DdeW'
+            cds.cbData = ctypes.sizeof(buf)
+            cds.lpData = ctypes.addressof(buf)
+            result = ctypes.c_size_t()
+            ok = user32.SendMessageTimeoutW(
+                int(hwnd), 0x004A, 0, ctypes.addressof(cds),
+                0x0002, 8000, ctypes.byref(result),
+            )
+            if ok and result.value:
+                return True
+            self.logger.debug(
+                f"Owned Sumatra DDE not handled (hwnd={hwnd}, ok={ok}, result={result.value})"
+            )
+            return False
+        except Exception as e:
+            self.logger.debug(f"Failed owned Sumatra DDE '{dde_cmd}': {e}")
+            return False
 
     def _send_sumatra_command(self, command_id: str, file_path: Optional[Path] = None) -> bool:
-        """Send a command to SumatraPDF and return True on success.
+        """Send a named command to the owned Sumatra instance.
 
-        If file_path is set, opens that file with -reuse-instance before sending the DDE command.
+        Kept for tests and callers that use CmdCloseAllTabs-style IDs.
+        file_path is ignored; use _open_pdf_in_viewer to open files.
         """
         cmd = (command_id or "").strip()
         if not cmd:
             return False
-
-        try:
-            configured_exe = ""
-            try:
-                configured_exe = self.config.get("PDF_VIEWER", "sumatra_exe", fallback="").strip().strip('"')
-            except Exception:
-                configured_exe = ""
-
-            ps_lines = [
-                "$ErrorActionPreference = 'Stop'",
-            ]
-
-            if configured_exe:
-                escaped_exe = configured_exe.replace("'", "''")
-                ps_lines.extend([
-                    f"$exe = '{escaped_exe}'",
-                    "if (-not (Test-Path -LiteralPath $exe)) { Write-Host 'NO_SUMATRA'; exit 2 }",
-                ])
-            else:
-                ps_lines.extend([
-                    "$sumatra = Get-Command SumatraPDF.exe -ErrorAction SilentlyContinue",
-                    "if (-not $sumatra) { Write-Host 'NO_SUMATRA'; exit 2 }",
-                    "$exe = $sumatra.Source",
-                ])
-
-            if file_path is not None:
-                open_target = str(file_path)
-                if sys.platform != 'win32':
-                    windows_path = self._to_windows_path(Path(file_path))
-                    if windows_path:
-                        open_target = windows_path
-                escaped_path = open_target.replace("'", "''")
-                ps_lines.extend([
-                    f"$targetFile = '{escaped_path}'",
-                    "& $exe -reuse-instance $targetFile | Out-Null",
-                    "Start-Sleep -Milliseconds 250",
-                ])
-
-            escaped_cmd = cmd.replace("'", "''")
-            ps_lines.extend([
-                f"$ddeCmd = '[{escaped_cmd}]'",
-                "& $exe -dde $ddeCmd | Out-Null",
-                "Write-Host 'SUCCESS'",
-            ])
-
-            ps_script = "; ".join(ps_lines)
-            result = subprocess.run(
-                ['powershell.exe', '-ExecutionPolicy', 'Bypass', '-Command', ps_script],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=6,
-                text=True,
-            )
-            if result.returncode == 0 and result.stdout and "SUCCESS" in result.stdout:
-                return True
-
-            if result.stdout:
-                self.logger.debug(f"Sumatra command stdout: {result.stdout.strip()}")
-            if result.stderr:
-                self.logger.debug(f"Sumatra command stderr: {result.stderr.strip()}")
-            return False
-        except Exception as e:
-            self.logger.debug(f"Failed to send Sumatra command '{cmd}': {e}")
-            return False
+        if not cmd.startswith('['):
+            cmd = f'[{cmd}]'
+        if sys.platform == 'win32' and not self._owned_sumatra_alive():
+            # Allow DDE before ensure when only closing; otherwise ensure first.
+            if 'Close' not in cmd and 'Exit' not in cmd:
+                if not self._ensure_owned_sumatra():
+                    return False
+        return self._send_owned_sumatra_dde(cmd)
 
     def _close_sumatra_all_tabs(self) -> bool:
-        """Close all tabs in SumatraPDF. Requires Sumatra 3.6+."""
+        """Close all tabs in the owned Sumatra instance. Requires Sumatra 3.6+."""
         if self._send_sumatra_command("CmdCloseAllTabs", None):
-            self.logger.info("Closed all tabs in SumatraPDF")
+            self.logger.info("Closed all tabs in owned SumatraPDF")
             return True
         self.logger.debug("CmdCloseAllTabs failed (Sumatra not running, old version, or no window)")
         return False
 
-    def _store_terminal_window_handle(self):
-        """Store terminal window handle at startup for later use."""
+    def _ensure_owned_sumatra(self) -> bool:
+        """Launch the daemon-owned Sumatra once and position it on the left half.
+
+        A live PID is not enough: Open/CmdExit need SUMATRA_PDF_FRAME. If the
+        window was closed (or ReuseInstance left a dead launcher PID), adopt a
+        surviving -appdata frame or relaunch.
+        """
         if sys.platform != 'win32':
-            # Only supported on native Windows where user32 APIs are available
-            self.logger.debug("Skipping terminal window handle storage on non-Windows platform")
-            return
-        
-        self.logger.info("Storing terminal window handle...")
+            return False
+        if self._owned_sumatra_alive():
+            hwnd = self._wait_for_owned_sumatra_hwnd(timeout_s=0.5)
+            if hwnd:
+                if not self._owned_sumatra_positioned:
+                    self._position_owned_sumatra_window(hwnd)
+                    self._owned_sumatra_positioned = True
+                return True
+            # Process exists but no frame (closed window / stale launcher PID).
+            self._owned_sumatra_pid = None
+            self._owned_sumatra_positioned = False
+
+        exe = self._sumatra_exe()
+        if not exe:
+            self.logger.warning(
+                "SumatraPDF.exe not found on PATH; set [PDF_VIEWER] sumatra_exe in config.personal.conf"
+            )
+            return False
+
+        appdata = self._sumatra_appdata_dir()
         try:
-            # Use PowerShell to find terminal window by process tree
-            # Get current Python process, find parent (WSL/bash), then find its parent (cmd.exe)
-            ps_script = '''
-# Define all types in a single Add-Type block so they can reference each other
+            self.logger.info(f"Starting owned SumatraPDF (-appdata {appdata})")
+            proc = subprocess.Popen(
+                [exe, '-appdata', str(appdata)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            self._owned_sumatra_pid = proc.pid
+            self._owned_sumatra_positioned = False
+        except Exception as e:
+            self.logger.warning(f"Failed to start owned SumatraPDF: {e}")
+            self._owned_sumatra_pid = None
+            return False
+
+        # Wait briefly for the main window, then position once.
+        hwnd = self._wait_for_owned_sumatra_hwnd(timeout_s=5.0)
+        if hwnd:
+            self._position_owned_sumatra_window(hwnd)
+            self._owned_sumatra_positioned = True
+        else:
+            self.logger.warning("Owned Sumatra window not found for initial positioning")
+        return bool(hwnd)
+
+    def _find_sumatra_frame_hwnd(self, pid: int) -> Optional[int]:
+        """Visible SUMATRA_PDF_FRAME for this PID, or None.
+
+        Process.MainWindowHandle is often a tooltip (tooltips_class32), which
+        cannot open a document.
+        """
+        if sys.platform != 'win32' or not pid:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            user32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+            user32.GetWindowThreadProcessId.argtypes = [
+                wintypes.HWND, ctypes.POINTER(wintypes.DWORD)
+            ]
+            user32.IsWindowVisible.argtypes = [wintypes.HWND]
+            user32.IsWindowVisible.restype = wintypes.BOOL
+            user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+
+            found: list[int] = []
+
+            def _callback(hwnd, _lparam):
+                wnd_pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wnd_pid))
+                if wnd_pid.value != int(pid) or not user32.IsWindowVisible(hwnd):
+                    return True
+                cls = ctypes.create_unicode_buffer(64)
+                user32.GetClassNameW(hwnd, cls, 64)
+                if cls.value == "SUMATRA_PDF_FRAME":
+                    found.append(int(hwnd))
+                    return False
+                return True
+
+            enum_proc = WNDENUMPROC(_callback)
+            user32.EnumWindows(enum_proc, 0)
+            return found[0] if found else None
+        except Exception:
+            return None
+
+    def _owned_sumatra_pids_for_appdata(self) -> list[int]:
+        """PIDs of SumatraPDF whose command line includes this daemon's -appdata dir."""
+        if sys.platform != 'win32':
+            return []
+        try:
+            appdata = str(self._sumatra_appdata_dir())
+            needle = appdata.replace("'", "''")
+            ps = (
+                f"$needle = '{needle}'.ToLowerInvariant(); "
+                "Get-CimInstance Win32_Process -Filter \"Name='SumatraPDF.exe'\" | "
+                "ForEach-Object { "
+                "  $cl = $_.CommandLine; "
+                "  if ($cl -and $cl.ToLowerInvariant().Contains($needle)) { $_.ProcessId } "
+                "}"
+            )
+            result = subprocess.run(
+                ['powershell.exe', '-NoProfile', '-Command', ps],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                text=True,
+            )
+            pids: list[int] = []
+            for line in (result.stdout or '').splitlines():
+                line = line.strip()
+                if line.isdigit():
+                    pids.append(int(line))
+            return pids
+        except Exception:
+            return []
+
+    def _wait_for_owned_sumatra_hwnd(self, timeout_s: float = 5.0) -> Optional[int]:
+        """Return the owned Sumatra frame handle, or None.
+
+        With ReuseInstance, a second launch can exit after handing off to an
+        already-running -appdata process. If the stored PID has no frame, adopt
+        that surviving process when it has SUMATRA_PDF_FRAME.
+        """
+        pid = getattr(self, '_owned_sumatra_pid', None)
+        if not pid:
+            return None
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            hwnd = self._find_sumatra_frame_hwnd(int(pid))
+            if hwnd:
+                return hwnd
+            for other in self._owned_sumatra_pids_for_appdata():
+                if other == int(pid):
+                    continue
+                hwnd = self._find_sumatra_frame_hwnd(other)
+                if hwnd:
+                    self._owned_sumatra_pid = other
+                    self.logger.info(
+                        f"Adopted owned Sumatra PID {other} (ReuseInstance handoff)"
+                    )
+                    return hwnd
+            time.sleep(0.25)
+        return None
+
+    def _position_owned_sumatra_window(self, hwnd: int) -> None:
+        """SetWindowPos the owned Sumatra window to the left half (once). No keyboard snap."""
+        if sys.platform != 'win32' or not hwnd:
+            return
+        ps_script = f'''
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
+public class Win32SumatraPos {{
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+    public const int SM_CXSCREEN = 0;
+    public const int SM_CYSCREEN = 1;
+    public const int SW_RESTORE = 9;
+    public const uint SWP_SHOWWINDOW = 0x0040;
+}}
+"@
+$hwnd = [IntPtr]{int(hwnd)}
+[Win32SumatraPos]::ShowWindow($hwnd, [Win32SumatraPos]::SW_RESTORE) | Out-Null
+$w = [int]([Win32SumatraPos]::GetSystemMetrics([Win32SumatraPos]::SM_CXSCREEN) / 2)
+$h = [Win32SumatraPos]::GetSystemMetrics([Win32SumatraPos]::SM_CYSCREEN)
+if ([Win32SumatraPos]::SetWindowPos($hwnd, [IntPtr]::Zero, 0, 0, $w, $h, [Win32SumatraPos]::SWP_SHOWWINDOW)) {{
+    Write-Host "SUCCESS"
+}} else {{
+    Write-Host "FAILED"
+}}
+'''
+        try:
+            result = subprocess.run(
+                ['powershell.exe', '-ExecutionPolicy', 'Bypass', '-Command', ps_script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+                text=True,
+            )
+            if result.stdout and "SUCCESS" in result.stdout:
+                self.logger.info("Owned Sumatra positioned on left half")
+            else:
+                self.logger.debug(f"Owned Sumatra position result: {(result.stdout or '').strip()}")
+        except Exception as e:
+            self.logger.debug(f"Could not position owned Sumatra: {e}")
 
+    def _store_terminal_window_handle(self):
+        """Store terminal window handle at startup for later use."""
+        if sys.platform != 'win32':
+            self.logger.debug("Skipping terminal window handle storage on non-Windows platform")
+            return
+
+        self.logger.info("Storing terminal window handle...")
+        try:
+            ps_script = '''
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
 public struct RECT {
     public int Left;
     public int Top;
     public int Right;
     public int Bottom;
 }
-
 public class Win32 {
     [DllImport("user32.dll")]
     public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
     [DllImport("user32.dll")]
     public static extern IntPtr GetForegroundWindow();
 }
-
 public class Win32Find {
     [DllImport("user32.dll")]
     public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
@@ -8908,609 +9663,372 @@ public class Win32Find {
 
 $found = $false
 
-# Strategy 1: Find by process tree - get cmd.exe that launched WSL
-$cmdProcesses = Get-Process -Name "cmd" -ErrorAction SilentlyContinue | Where-Object { 
-    $_.MainWindowHandle -ne [IntPtr]::Zero 
-} | Sort-Object StartTime -Descending
-
-Write-Host "Checking $($cmdProcesses.Count) cmd.exe processes..."
-foreach ($proc in $cmdProcesses) {
-    try {
-        $cmdLine = (Get-CimInstance Win32_Process -Filter "ProcessId = $($proc.Id)" -ErrorAction SilentlyContinue).CommandLine
-        Write-Host "Process $($proc.Id): $($proc.MainWindowTitle) - CmdLine: $cmdLine"
-        if ($cmdLine) {
-            $hasWsl = $cmdLine -like "*wsl*"
-            $hasDaemon = $cmdLine -like "*paper_processor_daemon*"
-            $notStatus = $cmdLine -notlike "*--status*"
-            Write-Host "  Has WSL: $hasWsl, Has daemon: $hasDaemon, Not status: $notStatus"
-            
-            if ($hasWsl -and $hasDaemon -and $notStatus) {
-                $hwnd = $proc.MainWindowHandle
-                $rect = New-Object RECT
-                if ([Win32]::GetWindowRect($hwnd, [ref]$rect)) {
-                    $width = $rect.Right - $rect.Left
-                    $height = $rect.Bottom - $rect.Top
-                    Write-Host "  Window size: ${width}x${height}"
-                    # Only use if reasonably sized
-                    if ($width -gt 100 -and $height -gt 100) {
-                        Write-Host "FOUND: $($hwnd.ToString())"
-                        $found = $true
-                        break
-                    }
-                }
-            }
+# Prefer foreground window at daemon start (usually the terminal that launched us)
+$hwnd = [Win32]::GetForegroundWindow()
+if ($hwnd -ne [IntPtr]::Zero) {
+    $rect = New-Object RECT
+    if ([Win32]::GetWindowRect($hwnd, [ref]$rect)) {
+        $width = $rect.Right - $rect.Left
+        $height = $rect.Bottom - $rect.Top
+        if ($width -gt 100 -and $height -gt 100) {
+            Write-Host "FOUND: $($hwnd.ToString())"
+            $found = $true
         }
-    } catch {
-        Write-Host "  Error: $_"
-        continue
     }
 }
 
-# Strategy 2: Find console window by class name
-if (!$found) {
-    Write-Host "Trying console window class name..."
-    try {
-        # Win32Find class already defined in the top-level Add-Type block
-        $hwnd = [Win32Find]::FindWindow("ConsoleWindowClass", $null)
-        if ($hwnd -ne [IntPtr]::Zero) {
-            $rect = New-Object RECT
-            if ([Win32Find]::GetWindowRect($hwnd, [ref]$rect)) {
-                $width = $rect.Right - $rect.Left
-                $height = $rect.Bottom - $rect.Top
-                Write-Host "Console window size: ${width}x${height}"
-                if ($width -gt 100 -and $height -gt 100) {
-                    Write-Host "FOUND: $($hwnd.ToString())"
-                    $found = $true
-                }
-            }
-        }
-    } catch {
-        Write-Host "Strategy 2 error: $_"
+if (-not $found) {
+    $hwnd = [Win32Find]::FindWindow("ConsoleWindowClass", $null)
+    if ($hwnd -ne [IntPtr]::Zero) {
+        Write-Host "FOUND: $($hwnd.ToString())"
+        $found = $true
     }
 }
 
-# Strategy 3: Use foreground window if no console found (fallback)
-if (!$found) {
-    Write-Host "Trying foreground window as fallback..."
-    try {
-        $hwnd = [Win32]::GetForegroundWindow()
-        if ($hwnd -ne [IntPtr]::Zero) {
-            $rect = New-Object RECT
-            if ([Win32]::GetWindowRect($hwnd, [ref]$rect)) {
-                $width = $rect.Right - $rect.Left
-                $height = $rect.Bottom - $rect.Top
-                Write-Host "Foreground window size: ${width}x${height}"
-                if ($width -gt 100 -and $height -gt 100) {
-                    Write-Host "FOUND: $($hwnd.ToString())"
-                    $found = $true
-                }
-            }
-        }
-    } catch {
-        Write-Host "Strategy 3 error: $_"
+if (-not $found) {
+    $procs = Get-Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.MainWindowHandle -ne [IntPtr]::Zero -and
+        ($_.ProcessName -match '^(WindowsTerminal|wt|cmd|powershell|pwsh|ConEmu64|Code)$')
+    } | Sort-Object StartTime -Descending | Select-Object -First 1
+    if ($procs) {
+        Write-Host "FOUND: $($procs.MainWindowHandle.ToString())"
+        $found = $true
     }
 }
 
-if (!$found) {
+if (-not $found) {
     Write-Host "NOTFOUND"
 }
 '''
-            result = subprocess.run(['powershell.exe', '-ExecutionPolicy', 'Bypass', '-Command', ps_script],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, text=True)
-            
-            if result.stdout:
-                output = result.stdout.strip()
-                # Always log the output for debugging
-                self.logger.info(f"Terminal handle search output: {output}")
-                # Look for "FOUND: <handle>" in output
-                match = re.search(r'FOUND:\s*(\d+)', output)
-                if match:
-                    handle_str = match.group(1)
-                    self._terminal_window_handle = handle_str
-                    self.logger.info(f"Stored terminal window handle: {handle_str}")
-                elif "NOTFOUND" in output:
-                    self.logger.warning("Terminal window handle not found (NOTFOUND)")
-                else:
-                    # If we got output but no FOUND, log it for debugging
-                    self.logger.warning(f"Terminal handle search completed but no handle found. Output: {output[:500]}")
+            result = subprocess.run(
+                ['powershell.exe', '-ExecutionPolicy', 'Bypass', '-Command', ps_script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=8,
+                text=True,
+            )
+            output = (result.stdout or '').strip()
+            match = re.search(r'FOUND:\s*(\d+)', output)
+            if match:
+                self._terminal_window_handle = match.group(1)
+                self.logger.info(f"Stored terminal window handle: {self._terminal_window_handle}")
             else:
-                self.logger.warning("Could not find terminal window handle (no output from script)")
-            if result.stderr:
-                self.logger.warning(f"Terminal handle search errors: {result.stderr.strip()}")
-            if result.returncode != 0:
-                self.logger.warning(f"Terminal handle search script exited with code: {result.returncode}")
-                
+                self.logger.warning(f"Terminal window handle not found. Output: {output[:500]}")
         except Exception as e:
             self.logger.warning(f"Could not store terminal window handle: {e}")
-    
+
     def _position_terminal_window(self):
-        """Position terminal window on the right half of the screen using Windows Snap.
-        
-        Uses Windows keyboard shortcut (Win+Right) to snap window to right half.
-        This is more reliable than manual positioning and can create snap groups.
-        """
+        """Position terminal on the right half once via SetWindowPos (no keyboard snap)."""
         if sys.platform != 'win32':
-            # Window snapping is only supported on native Windows
             self.logger.debug("Skipping terminal window positioning on non-Windows platform")
             return
-        
-        self.logger.info("Positioning terminal window to right half using Windows Snap...")
-        try:
-            # Use Windows keyboard shortcut to snap window to right half
-            # This uses Windows' native snap functionality which is more reliable
-            ps_script = '''
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class Win32 {
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")]
-    public static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")]
-    public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, int dwExtraInfo);
-}
-"@
 
-# Find console window - try multiple strategies
-$hwnd = [IntPtr]::Zero
-
-# Strategy 1: Find console window by class name (most reliable)
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class Win32Find {
-    [DllImport("user32.dll")]
-    public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
-}
-"@
-$hwnd = [Win32Find]::FindWindow("ConsoleWindowClass", $null)
-if ($hwnd -ne [IntPtr]::Zero) {
-    Write-Host "Found console window by class name"
-}
-
-# Strategy 2: Find most recent cmd.exe window
-if ($hwnd -eq [IntPtr]::Zero) {
-    $cmdProcesses = Get-Process -Name "cmd" -ErrorAction SilentlyContinue | Where-Object { 
-        $_.MainWindowHandle -ne [IntPtr]::Zero 
-    } | Sort-Object StartTime -Descending | Select-Object -First 1
-    
-    if ($cmdProcesses) {
-        $hwnd = $cmdProcesses.MainWindowHandle
-        Write-Host "Found most recent cmd.exe window (PID: $($cmdProcesses.Id))"
-    }
-}
-
-# Strategy 3: Use foreground window if no console found (fallback)
-if ($hwnd -eq [IntPtr]::Zero) {
-    $hwnd = [Win32]::GetForegroundWindow()
-    if ($hwnd -ne [IntPtr]::Zero) {
-        Write-Host "Using foreground window as fallback"
-    }
-}
-
-if ($hwnd -ne [IntPtr]::Zero) {
-    # Add window positioning functions
-    Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class Win32Pos {
-    [DllImport("user32.dll")]
-    public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-    [DllImport("user32.dll")]
-    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-    [DllImport("user32.dll")]
-    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-    [DllImport("user32.dll")]
-    public static extern int GetSystemMetrics(int nIndex);
-    public const int SM_CXSCREEN = 0;
-    public const int SM_CYSCREEN = 1;
-    public const int SW_RESTORE = 9;
-    public const uint SWP_SHOWWINDOW = 0x0040;
-}
-public struct RECT {
-    public int Left;
-    public int Top;
-    public int Right;
-    public int Bottom;
-}
-"@
-    
-    # Restore window if minimized
-    [Win32Pos]::ShowWindow($hwnd, [Win32Pos]::SW_RESTORE)
-    Start-Sleep -Milliseconds 100
-    
-    # Bring window to foreground (if not already)
-    [Win32]::SetForegroundWindow($hwnd)
-    Start-Sleep -Milliseconds 200
-    
-    # Get screen dimensions
-    $screenWidth = [Win32Pos]::GetSystemMetrics([Win32Pos]::SM_CXSCREEN)
-    $screenHeight = [Win32Pos]::GetSystemMetrics([Win32Pos]::SM_CYSCREEN)
-    
-    # Calculate right half position and size
-    $rightHalfWidth = [int]($screenWidth / 2)
-    $rightHalfHeight = $screenHeight
-    $rightHalfX = $screenWidth / 2
-    $rightHalfY = 0
-    
-    # Use SetWindowPos to position AND size explicitly
-    $result = [Win32Pos]::SetWindowPos($hwnd, [IntPtr]::Zero, $rightHalfX, $rightHalfY, $rightHalfWidth, $rightHalfHeight, [Win32Pos]::SWP_SHOWWINDOW)
-    
-    if ($result) {
-        Write-Host "Positioned terminal window using SetWindowPos (right half, $rightHalfWidth x $rightHalfHeight)"
-        Start-Sleep -Milliseconds 100
-        # Also try Windows Snap as backup to ensure it's properly snapped
-        [Win32]::keybd_event(0x5B, 0, 0, 0)  # Win key down
-        Start-Sleep -Milliseconds 50
-        [Win32]::keybd_event(0x27, 0, 0, 0)  # Right arrow down
-        Start-Sleep -Milliseconds 50
-        [Win32]::keybd_event(0x27, 0, 0x0002, 0)  # Right arrow up
-        [Win32]::keybd_event(0x5B, 0, 0x0002, 0)  # Win key up
-        Write-Host "SUCCESS"
-    } else {
-        Write-Host "SetWindowPos failed, trying Windows Snap only"
-        # Fallback to Windows Snap
-        [Win32]::keybd_event(0x5B, 0, 0, 0)  # Win key down
-        Start-Sleep -Milliseconds 50
-        [Win32]::keybd_event(0x27, 0, 0, 0)  # Right arrow down
-        Start-Sleep -Milliseconds 50
-        [Win32]::keybd_event(0x27, 0, 0x0002, 0)  # Right arrow up
-        [Win32]::keybd_event(0x5B, 0, 0x0002, 0)  # Win key up
-        Write-Host "SUCCESS"
-    }
-} else {
-    Write-Host "Could not find terminal window"
-}
-'''
-            
-            result = subprocess.run(['powershell.exe', '-ExecutionPolicy', 'Bypass', '-Command', ps_script],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, text=True)
-            
-            if result.stdout:
-                output = result.stdout.strip()
-                if "SUCCESS" in output:
-                    self.logger.info("Terminal window snapped to right half successfully")
-                else:
-                    self.logger.info(f"Terminal snap output: {output}")
-            if result.stderr:
-                self.logger.warning(f"Terminal snap errors: {result.stderr.strip()}")
-                
-        except subprocess.TimeoutExpired:
-            self.logger.warning("Terminal snap script timed out")
-        except Exception as e:
-            self.logger.warning(f"Could not snap terminal window: {e}")
-    
-    def _position_pdf_window(self, pdf_path: Path):
-        """Position PDF viewer window on the left half of the screen and ensure it's on the same desktop as terminal.
-        
-        Args:
-            pdf_path: Path to PDF file (used to find window by title)
-        """
-        # Only supported on native Windows where user32 APIs are available
-        if sys.platform != 'win32':
-            self.logger.debug("Skipping PDF window positioning on non-Windows platform")
-            return
-        
-        # Retry logic: Sumatra may take a moment to open
-        max_retries = 3
-        retry_delay = 0.5
-        
-        for attempt in range(max_retries):
-            try:
-                if sys.platform != 'win32':
-                    windows_path = self._to_windows_path(pdf_path)
-                    if not windows_path:
-                        return
-                    filename = Path(windows_path).name
-                else:
-                    filename = pdf_path.name
-                
-                # Get terminal window handle if stored
-                terminal_hwnd = None
-                if hasattr(self, '_terminal_window_handle') and self._terminal_window_handle:
-                    try:
-                        terminal_hwnd = int(self._terminal_window_handle)
-                    except (ValueError, TypeError):
-                        terminal_hwnd = None
-                
-                # PowerShell script to find PDF viewer, move to same desktop as terminal, and position it
-                ps_script = f'''
+        self.logger.info("Positioning terminal window to right half...")
+        handle = getattr(self, '_terminal_window_handle', None) or ""
+        ps_script = f'''
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public class Win32 {{
-    [DllImport("user32.dll")]
-    public static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")]
-    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-    [DllImport("user32.dll")]
-    public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-    [DllImport("user32.dll")]
-    public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-    [DllImport("user32.dll")]
-    public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, int dwExtraInfo);
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")]
-    public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
 }}
-public struct RECT {{
-    public int Left;
-    public int Top;
-    public int Right;
-    public int Bottom;
+public class Win32Find {{
+    [DllImport("user32.dll")] public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
 }}
-"@
-
-$filename = "{filename}"
-$terminalHwnd = {terminal_hwnd if terminal_hwnd else "[IntPtr]::Zero"}
-
-# Find Sumatra PDF process specifically
-$sumatraProcesses = Get-Process -Name "SumatraPDF" -ErrorAction SilentlyContinue | Where-Object {{
-    $_.MainWindowHandle -ne [IntPtr]::Zero
-}}
-
-$pdfHwnd = [IntPtr]::Zero
-foreach ($proc in $sumatraProcesses) {{
-    $title = $proc.MainWindowTitle
-    # Match by filename in title or just use first Sumatra window
-    if ($title -like "*$filename*" -or $sumatraProcesses.Count -eq 1) {{
-        $pdfHwnd = $proc.MainWindowHandle
-        Write-Host "Found Sumatra PDF window: $title"
-        break
-    }}
-}}
-
-# Fallback: find any PDF viewer with filename in title
-if ($pdfHwnd -eq [IntPtr]::Zero) {{
-    $processes = Get-Process | Where-Object {{
-        $_.MainWindowHandle -ne [IntPtr]::Zero -and
-        ($_.MainWindowTitle -like "*$filename*" -or $_.MainWindowTitle -like "*PDF*")
-    }} | Select-Object -First 1
-    
-    if ($processes) {{
-        $pdfHwnd = $processes.MainWindowHandle
-        Write-Host "Found PDF viewer window: $($processes.ProcessName) - $($processes.MainWindowTitle)"
-    }}
-}}
-
-if ($pdfHwnd -ne [IntPtr]::Zero) {{
-    # Step 1: Ensure PDF viewer is on the same desktop as terminal
-    # Bring terminal to foreground first (if we have its handle) to switch to its desktop
-    if ($terminalHwnd -ne [IntPtr]::Zero) {{
-        try {{
-            $terminalPtr = [IntPtr]$terminalHwnd
-            if ([Win32]::IsWindowVisible($terminalPtr)) {{
-                # Restore window if minimized, then bring to foreground
-                [Win32]::ShowWindow($terminalPtr, 9)  # SW_RESTORE = 9
-                Start-Sleep -Milliseconds 150
-                [Win32]::SetForegroundWindow($terminalPtr)
-                # Wait longer to ensure virtual desktop switch completes
-                Start-Sleep -Milliseconds 800
-                Write-Host "Brought terminal to foreground (switched to terminal desktop)"
-            }}
-        }} catch {{
-            Write-Host "Could not bring terminal to foreground: $_"
-        }}
-    }}
-    
-    # Step 2: Bring PDF viewer to foreground (this moves it to current desktop)
-    [Win32]::ShowWindow($pdfHwnd, 9)  # SW_RESTORE = 9
-    Start-Sleep -Milliseconds 150
-    [Win32]::SetForegroundWindow($pdfHwnd)
-    Start-Sleep -Milliseconds 300
-    Write-Host "Brought PDF viewer to foreground"
-    
-    # Step 3: Position PDF viewer relative to terminal or use Windows Snap
-    if ($terminalHwnd -ne [IntPtr]::Zero) {{
-        try {{
-            $terminalPtr = [IntPtr]$terminalHwnd
-            $terminalRect = New-Object RECT
-            if ([Win32]::GetWindowRect($terminalPtr, [ref]$terminalRect)) {{
-                $terminalLeft = $terminalRect.Left
-                $terminalTop = $terminalRect.Top
-                $terminalWidth = $terminalRect.Right - $terminalRect.Left
-                $terminalHeight = $terminalRect.Bottom - $terminalRect.Top
-                
-                # Get screen dimensions using Add-Type
-                Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class ScreenInfo {{
-    [DllImport("user32.dll")]
-    public static extern int GetSystemMetrics(int nIndex);
+public class Win32Pos {{
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
     public const int SM_CXSCREEN = 0;
     public const int SM_CYSCREEN = 1;
+    public const int SW_RESTORE = 9;
+    public const uint SWP_SHOWWINDOW = 0x0040;
 }}
 "@
-                $screenWidth = [ScreenInfo]::GetSystemMetrics([ScreenInfo]::SM_CXSCREEN)
-                $screenHeight = [ScreenInfo]::GetSystemMetrics([ScreenInfo]::SM_CYSCREEN)
-                
-                # Position PDF viewer on left half, terminal on right half
-                # Calculate left half position and size explicitly
-                $pdfWidth = [int]($screenWidth / 2)
-                $pdfHeight = $screenHeight
-                $pdfX = 0
-                $pdfY = 0
-                
-                # Use SetWindowPos to position AND size explicitly
-                $result = [Win32]::SetWindowPos($pdfHwnd, [IntPtr]::Zero, $pdfX, $pdfY, $pdfWidth, $pdfHeight, 0x0040)
-                if ($result) {{
-                    Write-Host "Positioned PDF viewer using SetWindowPos (left half, $pdfWidth x $pdfHeight)"
-                    Start-Sleep -Milliseconds 100
-                    # Also try Windows Snap as backup to ensure it's properly snapped
-                    [Win32]::keybd_event(0x5B, 0, 0, 0)  # Win key down
-                    Start-Sleep -Milliseconds 50
-                    [Win32]::keybd_event(0x25, 0, 0, 0)  # Left arrow down
-                    Start-Sleep -Milliseconds 50
-                    [Win32]::keybd_event(0x25, 0, 0x0002, 0)  # Left arrow up
-                    [Win32]::keybd_event(0x5B, 0, 0x0002, 0)  # Win key up
-                }} else {{
-                    Write-Host "SetWindowPos failed, trying Windows Snap only"
-                    # Fallback to Windows Snap
-                    [Win32]::keybd_event(0x5B, 0, 0, 0)  # Win key down
-                    Start-Sleep -Milliseconds 50
-                    [Win32]::keybd_event(0x25, 0, 0, 0)  # Left arrow down
-                    Start-Sleep -Milliseconds 50
-                    [Win32]::keybd_event(0x25, 0, 0x0002, 0)  # Left arrow up
-                    [Win32]::keybd_event(0x5B, 0, 0x0002, 0)  # Win key up
-                }}
-            }} else {{
-                Write-Host "Could not get terminal window rect, using Windows Snap"
-                # Fallback to Windows Snap
-                [Win32]::keybd_event(0x5B, 0, 0, 0)  # Win key down
-                Start-Sleep -Milliseconds 50
-                [Win32]::keybd_event(0x25, 0, 0, 0)  # Left arrow down
-                Start-Sleep -Milliseconds 50
-                [Win32]::keybd_event(0x25, 0, 0x0002, 0)  # Left arrow up
-                [Win32]::keybd_event(0x5B, 0, 0x0002, 0)  # Win key up
-            }}
-        }} catch {{
-            Write-Host "Error positioning relative to terminal: $_"
-            # Fallback to Windows Snap
-            [Win32]::keybd_event(0x5B, 0, 0, 0)  # Win key down
-            Start-Sleep -Milliseconds 50
-            [Win32]::keybd_event(0x25, 0, 0, 0)  # Left arrow down
-            Start-Sleep -Milliseconds 50
-            [Win32]::keybd_event(0x25, 0, 0x0002, 0)  # Left arrow up
-            [Win32]::keybd_event(0x5B, 0, 0x0002, 0)  # Win key up
-        }}
+
+$hwnd = [IntPtr]::Zero
+$stored = "{handle}"
+if ($stored -ne "") {{
+    try {{ $hwnd = [IntPtr]::new([int64]$stored) }} catch {{ $hwnd = [IntPtr]::Zero }}
+}}
+if ($hwnd -eq [IntPtr]::Zero) {{
+    $hwnd = [Win32Find]::FindWindow("ConsoleWindowClass", $null)
+}}
+if ($hwnd -eq [IntPtr]::Zero) {{
+    $hwnd = [Win32]::GetForegroundWindow()
+}}
+
+if ($hwnd -ne [IntPtr]::Zero) {{
+    [Win32Pos]::ShowWindow($hwnd, [Win32Pos]::SW_RESTORE) | Out-Null
+    $screenWidth = [Win32Pos]::GetSystemMetrics([Win32Pos]::SM_CXSCREEN)
+    $screenHeight = [Win32Pos]::GetSystemMetrics([Win32Pos]::SM_CYSCREEN)
+    $w = [int]($screenWidth / 2)
+    $x = $screenWidth - $w
+    if ([Win32Pos]::SetWindowPos($hwnd, [IntPtr]::Zero, $x, 0, $w, $screenHeight, [Win32Pos]::SWP_SHOWWINDOW)) {{
+        Write-Host "SUCCESS"
     }} else {{
-        # No terminal handle - use Windows Snap
-        Write-Host "No terminal handle, using Windows Snap"
-        [Win32]::keybd_event(0x5B, 0, 0, 0)  # Win key down
-        Start-Sleep -Milliseconds 50
-        [Win32]::keybd_event(0x25, 0, 0, 0)  # Left arrow down
-        Start-Sleep -Milliseconds 50
-        [Win32]::keybd_event(0x25, 0, 0x0002, 0)  # Left arrow up
-        [Win32]::keybd_event(0x5B, 0, 0x0002, 0)  # Win key up
+        Write-Host "FAILED"
     }}
-    
-    Write-Host "SUCCESS"
 }} else {{
-    Write-Host "PDF viewer window not found"
+    Write-Host "Could not find terminal window"
 }}
 '''
-                
-                result = subprocess.run(['powershell.exe', '-ExecutionPolicy', 'Bypass', '-Command', ps_script],
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, text=True)
-                
-                if result.stdout and "SUCCESS" in result.stdout:
-                    self.logger.info(f"PDF viewer positioned successfully (attempt {attempt + 1})")
-                    if result.stdout.strip():
-                        self.logger.debug(f"Positioning output: {result.stdout.strip()}")
-                    return
-                elif attempt < max_retries - 1:
-                    self.logger.debug(f"PDF viewer not found yet, retrying in {retry_delay}s...")
-                    time.sleep(retry_delay)
+        try:
+            result = subprocess.run(
+                ['powershell.exe', '-ExecutionPolicy', 'Bypass', '-Command', ps_script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+                text=True,
+            )
+            if result.stdout and "SUCCESS" in result.stdout:
+                self.logger.info("Terminal window positioned on right half")
+            elif result.stdout:
+                self.logger.info(f"Terminal position output: {result.stdout.strip()}")
+        except Exception as e:
+            self.logger.warning(f"Could not position terminal window: {e}")
+
+    def _open_url_default_browser(self, url: str) -> None:
+        """Open URL with the Windows default browser; prefer a new window when supported."""
+        exe = None
+        try:
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+            ) as key:
+                prog_id, _ = winreg.QueryValueEx(key, "ProgId")
+            command = None
+            for root, subkey in (
+                (winreg.HKEY_CURRENT_USER, rf"Software\Classes\{prog_id}\shell\open\command"),
+                (winreg.HKEY_CLASSES_ROOT, rf"{prog_id}\shell\open\command"),
+            ):
+                try:
+                    with winreg.OpenKey(root, subkey) as key:
+                        command, _ = winreg.QueryValueEx(key, None)
+                    if command:
+                        break
+                except OSError:
+                    continue
+            if command:
+                cmd = command.strip()
+                if cmd.startswith('"'):
+                    end = cmd.find('"', 1)
+                    exe = Path(cmd[1:end]) if end > 1 else None
                 else:
-                    if result.stdout:
-                        self.logger.warning(f"PDF viewer positioning failed: {result.stdout.strip()}")
-                    if result.stderr:
-                        self.logger.warning(f"PDF viewer positioning errors: {result.stderr.strip()}")
-                        
-            except subprocess.TimeoutExpired:
-                self.logger.warning("PDF viewer positioning script timed out")
+                    exe = Path(cmd.split(' ', 1)[0].strip('"'))
+                if exe and not exe.is_file():
+                    exe = None
+        except Exception:
+            exe = None
+
+        if exe and exe.name.lower() in {
+            'msedge.exe', 'chrome.exe', 'brave.exe', 'opera.exe', 'vivaldi.exe'
+        }:
+            subprocess.Popen(
+                [str(exe), '--new-window', url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return
+        if exe:
+            subprocess.Popen([str(exe), url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        os.startfile(url)
+
+    def _open_web_zotero_library(self) -> None:
+        """Open configured Web Zotero URL (skipped if empty). Place on other screen when possible."""
+        url = (getattr(self, 'zotero_web_library_url', None) or '').strip()
+        if not url:
+            return
+
+        try:
+            self.logger.info(f"Opening Web Zotero library: {url}")
+            if not self.is_windows:
+                webbrowser.open(url, new=2)
+                return
+
+            self._open_url_default_browser(url)
+            time.sleep(2.0)
+            self._position_browser_on_other_screen()
+        except Exception as e:
+            self.logger.warning(f"Could not open Web Zotero library: {e}")
+
+    def _position_browser_on_other_screen(self) -> None:
+        """Activate browser on this desktop; maximize on the non-terminal monitor if present."""
+        if sys.platform != 'win32':
+            return
+
+        terminal_hwnd = 0
+        if getattr(self, '_terminal_window_handle', None):
+            try:
+                terminal_hwnd = int(self._terminal_window_handle)
+            except (ValueError, TypeError):
+                terminal_hwnd = 0
+
+        for attempt in range(3):
+            try:
+                ps_script = f'''
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class Win32Browser {{
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+}}
+public struct RECT {{ public int Left; public int Top; public int Right; public int Bottom; }}
+"@
+
+$terminalHwnd = [IntPtr]{terminal_hwnd}
+$screens = [System.Windows.Forms.Screen]::AllScreens
+$terminalScreen = [System.Windows.Forms.Screen]::PrimaryScreen
+if ($terminalHwnd -ne [IntPtr]::Zero -and [Win32Browser]::IsWindowVisible($terminalHwnd)) {{
+    $r = New-Object RECT
+    if ([Win32Browser]::GetWindowRect($terminalHwnd, [ref]$r)) {{
+        $pt = New-Object System.Drawing.Point(([int](($r.Left+$r.Right)/2)), ([int](($r.Top+$r.Bottom)/2)))
+        foreach ($s in $screens) {{ if ($s.Bounds.Contains($pt)) {{ $terminalScreen = $s; break }} }}
+    }}
+}}
+
+$otherScreen = $null
+if ($screens.Count -ge 2) {{
+    foreach ($s in $screens) {{
+        if ($s.DeviceName -ne $terminalScreen.DeviceName) {{ $otherScreen = $s; break }}
+    }}
+}}
+
+$names = @('msedge','chrome','firefox','brave','opera','vivaldi')
+$candidates = @(Get-Process -ErrorAction SilentlyContinue | Where-Object {{
+    $_.MainWindowHandle -ne [IntPtr]::Zero -and ($names -contains $_.ProcessName.ToLower())
+}})
+$browserHwnd = [IntPtr]::Zero
+foreach ($p in $candidates) {{
+    if ($p.MainWindowTitle -like '*Zotero*' -or $p.MainWindowTitle -like '*zotero.org*') {{
+        $browserHwnd = $p.MainWindowHandle; break
+    }}
+}}
+if ($browserHwnd -eq [IntPtr]::Zero -and $candidates.Count -gt 0) {{
+    $browserHwnd = ($candidates | Sort-Object StartTime -Descending | Select-Object -First 1).MainWindowHandle
+}}
+if ($browserHwnd -eq [IntPtr]::Zero) {{ Write-Host "BROWSER_NOT_FOUND"; exit 1 }}
+
+[Win32Browser]::ShowWindow($browserHwnd, 9)
+Start-Sleep -Milliseconds 100
+
+if ($otherScreen) {{
+    $wa = $otherScreen.WorkingArea
+    if ([Win32Browser]::SetWindowPos($browserHwnd, [IntPtr]::Zero, $wa.X, $wa.Y, $wa.Width, $wa.Height, 0x0040)) {{
+        [Win32Browser]::ShowWindow($browserHwnd, 3)
+        Write-Host "SUCCESS"
+    }} else {{ Write-Host "SETWINDOWPOS_FAILED"; exit 1 }}
+}} else {{
+    Write-Host "SINGLE_MONITOR"
+}}
+'''
+                result = subprocess.run(
+                    ['powershell.exe', '-ExecutionPolicy', 'Bypass', '-Command', ps_script],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=10,
+                    text=True,
+                )
+                output = (result.stdout or '').strip()
+                if "SUCCESS" in output or "SINGLE_MONITOR" in output:
+                    self.logger.info(f"Web Zotero browser ready: {output.splitlines()[-1] if output else 'ok'}")
+                    return
+                if attempt < 2:
+                    time.sleep(0.6)
+                else:
+                    self.logger.warning(f"Could not place Web Zotero browser: {output or 'no output'}")
             except Exception as e:
-                self.logger.debug(f"Could not position PDF window (attempt {attempt + 1}): {e}")
-                if attempt < max_retries - 1:
-                    time.sleep(retry_delay)
-    
+                self.logger.debug(f"Browser placement attempt {attempt + 1} failed: {e}")
+                if attempt < 2:
+                    time.sleep(0.6)
+
     def _return_focus_to_terminal(self):
-        """Return focus to terminal window after PDF viewer opens."""
+        """Return focus to terminal window (used once after initial layout)."""
         self.logger.info("Returning focus to terminal window...")
         try:
             handle_arg = self._terminal_window_handle if self._terminal_window_handle else ""
             ps_script = f'''
 param([string]$StoredHandle = "{handle_arg}")
-
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public class Win32 {{
-    [DllImport("user32.dll")]
-    public static extern bool SetForegroundWindow(IntPtr hWnd);
-    [DllImport("user32.dll")]
-    public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
 }}
 "@
-
 $hwnd = [IntPtr]::Zero
-
-# Try stored handle first
 if ($StoredHandle -and $StoredHandle -ne "") {{
-    try {{
-        $hwnd = [IntPtr]::new([int64]$StoredHandle)
-        Write-Host "Using stored handle for focus: $StoredHandle"
-    }} catch {{
-        Write-Host "Invalid stored handle, finding window..."
-    }}
+    try {{ $hwnd = [IntPtr]::new([int64]$StoredHandle) }} catch {{ }}
 }}
-
-# If no stored handle, find window
 if ($hwnd -eq [IntPtr]::Zero) {{
-    # Strategy 1: Find console window by class name
     $hwnd = [Win32]::FindWindow("ConsoleWindowClass", $null)
-    if ($hwnd -ne [IntPtr]::Zero) {{
-        Write-Host "Found console window by class name"
-    }}
 }}
-
-# Strategy 2: Find cmd.exe with WSL
-if ($hwnd -eq [IntPtr]::Zero) {{
-    $cmdProcesses = Get-Process -Name "cmd" -ErrorAction SilentlyContinue | Where-Object {{ 
-        $_.MainWindowHandle -ne [IntPtr]::Zero 
-    }} | Sort-Object StartTime -Descending
-    
-    foreach ($proc in $cmdProcesses) {{
-        try {{
-            $cmdLine = (Get-CimInstance Win32_Process -Filter "ProcessId = $($proc.Id)" -ErrorAction SilentlyContinue).CommandLine
-            if ($cmdLine -and $cmdLine -like "*wsl*" -and $cmdLine -notlike "*--status*") {{
-                $hwnd = $proc.MainWindowHandle
-                Write-Host "Found cmd.exe window (PID: $($proc.Id))"
-                break
-            }}
-        }} catch {{
-            continue
-        }}
-    }}
-}}
-
-# Set focus
 if ($hwnd -ne [IntPtr]::Zero) {{
-    $result = [Win32]::SetForegroundWindow($hwnd)
-    if ($result) {{
-        Write-Host "SUCCESS"
-    }} else {{
-        Write-Host "SetForegroundWindow returned false"
-    }}
+    [Win32]::ShowWindow($hwnd, 9) | Out-Null
+    if ([Win32]::SetForegroundWindow($hwnd)) {{ Write-Host "SUCCESS" }} else {{ Write-Host "FAILED" }}
 }} else {{
     Write-Host "Could not find terminal window"
 }}
 '''
-            
-            result = subprocess.run(['powershell.exe', '-ExecutionPolicy', 'Bypass', '-Command', ps_script],
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=5, text=True)
-            
+            result = subprocess.run(
+                ['powershell.exe', '-ExecutionPolicy', 'Bypass', '-Command', ps_script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+                text=True,
+            )
             if result.stdout and "SUCCESS" in result.stdout:
                 self.logger.info("Focus returned to terminal successfully")
-            else:
-                if result.stdout:
-                    self.logger.debug(f"Focus management output: {result.stdout.strip()}")
-                    
+            elif result.stdout:
+                self.logger.debug(f"Focus management output: {result.stdout.strip()}")
         except Exception as e:
             self.logger.debug(f"Could not return focus to terminal: {e}")
-    
+
     def _close_pdf_viewer(self):
-        """Close all Sumatra tabs when processing completes."""
+        """Close tabs in owned Sumatra so Windows file locks are released; keep process alive."""
         try:
             self._close_sumatra_all_tabs()
             if hasattr(self, '_pdf_viewer_process'):
                 delattr(self, '_pdf_viewer_process')
         except Exception as e:
             self.logger.debug(f"Could not close PDF viewer: {e}")
-    
+
+    def _exit_owned_sumatra(self):
+        """Exit only the daemon-owned Sumatra instance on shutdown."""
+        if sys.platform != 'win32':
+            return
+        pid = getattr(self, '_owned_sumatra_pid', None)
+        if not pid and not self._owned_sumatra_alive():
+            return
+        try:
+            if self._send_owned_sumatra_dde('[CmdExit]'):
+                self.logger.info("Requested owned Sumatra exit via CmdExit")
+            time.sleep(0.4)
+            if self._owned_sumatra_alive() and pid:
+                subprocess.run(
+                    ['powershell.exe', '-NoProfile', '-Command',
+                     f'Stop-Process -Id {int(pid)} -Force -ErrorAction SilentlyContinue'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+                self.logger.info(f"Terminated owned Sumatra PID {pid}")
+        except Exception as e:
+            self.logger.debug(f"Could not exit owned Sumatra: {e}")
+        finally:
+            self._owned_sumatra_pid = None
+            self._owned_sumatra_positioned = False
+
     def process_existing_files(self):
         """Process existing PDF files in the watch directory."""
         self.logger.info("Checking for existing PDF files to process...")
@@ -9559,6 +10077,8 @@ if ($hwnd -ne [IntPtr]::Zero) {{
         if self.observer:
             self.observer.stop()
             self.observer.join()
+        
+        self._exit_owned_sumatra()
         
         # Shutdown services using ServiceManager
         if hasattr(self, 'service_manager'):
@@ -10304,10 +10824,9 @@ if ($hwnd -ne [IntPtr]::Zero) {{
     def _resolve_author_list_entries(self, name: str) -> list:
         """Resolve a typed/extracted author name into selection-list entries.
         
-        Exact full-name hit → one recognized entry.
-        Single last-name hit → keep display name, set recognized_as + paper_count.
-        Multiple last-name hits → one entry per Zotero creator (for disambiguation).
-        No match → one unrecognized entry.
+        Delegates to AuthorValidator.resolve_list_entries when available.
+        Surname-only with several Zotero hits expands for disambiguation;
+        a full name that is not one of those creators stays as typed.
         """
         unknown = {
             'name': name,
@@ -10317,46 +10836,21 @@ if ($hwnd -ne [IntPtr]::Zero) {{
         }
         if not self.author_validator:
             return [unknown]
-        
-        exact = self.author_validator.get_author_info(name)
-        if exact:
-            return [{
-                'name': name,
-                'paper_count': exact.get('paper_count', 0),
-                'recognized': True,
-                'recognized_as': exact.get('name'),
-            }]
-        
-        matches = self.author_validator.find_by_lastname(name)
-        if len(matches) == 1:
-            match = matches[0]
-            return [{
-                'name': name,
-                'paper_count': match.get('paper_count', 0),
-                'recognized': True,
-                'recognized_as': match.get('name'),
-            }]
-        if len(matches) > 1:
-            return [{
-                'name': m['name'],
-                'paper_count': m.get('paper_count', 0),
-                'recognized': True,
-                'recognized_as': m['name'],
-            } for m in matches]
-        
-        try:
-            suggestion = self.author_validator.suggest_ocr_correction(name)
-            if suggestion:
-                return [{
-                    'name': name,
-                    'paper_count': suggestion.get('paper_count', 0),
-                    'recognized': True,
-                    'recognized_as': suggestion.get('corrected_name'),
-                }]
-        except Exception:
-            pass
-        
-        return [unknown]
+        return self.author_validator.resolve_list_entries(name)
+    
+    def _extend_author_info_deduped(self, author_info: list, resolved: list) -> list:
+        """Append resolved entries whose display names are not already listed (casefold)."""
+        existing = {(info.get('name') or '').casefold() for info in author_info}
+        added = []
+        for entry in resolved:
+            key = (entry.get('name') or '').casefold()
+            if key and key in existing:
+                continue
+            author_info.append(entry)
+            if key:
+                existing.add(key)
+            added.append(entry)
+        return added
     
     def select_authors_for_search(self, authors: list) -> list:
         """Let user select which authors to search by and in what order.
@@ -10461,17 +10955,31 @@ if ($hwnd -ne [IntPtr]::Zero) {{
                 edit_choice = input(f"Enter number (1-{max_num}): ").strip()
                 if edit_choice in author_map:
                     old_name = author_map[edit_choice]
+                    print(
+                        "Tip: D. Fischer, DH Fischer, D.H. Fischer, "
+                        "[Fischer, David Hacket], David Hacket Fischer"
+                    )
                     new_name = input(f"Edit '{old_name}' to: ").strip()
                     if new_name:
                         edit_idx = int(edit_choice) - 1
-                        resolved = self._resolve_author_list_entries(new_name)
-                        author_info[edit_idx:edit_idx + 1] = resolved
+                        # Allow multi-author paste; replace slot with first, append rest
+                        typed = parse_author_list(new_name) or [new_name]
+                        others = author_info[:edit_idx] + author_info[edit_idx + 1:]
+                        author_info = others
+                        added_all = []
+                        for typed_name in typed:
+                            resolved = self._resolve_author_list_entries(typed_name)
+                            added_all.extend(
+                                self._extend_author_info_deduped(author_info, resolved)
+                            )
                         authors = [info['name'] for info in author_info]
-                        if len(resolved) == 1:
-                            print(f"✅ Updated: {old_name} → {resolved[0]['name']}")
+                        if not added_all:
+                            print(f"⚠️  '{new_name}' already on the list (no change)")
+                        elif len(added_all) == 1:
+                            print(f"✅ Updated: {old_name} → {added_all[0]['name']}")
                         else:
-                            names = ', '.join(r['name'] for r in resolved)
-                            print(f"✅ Updated: {old_name} → {len(resolved)} matches: {names}")
+                            names = ', '.join(r['name'] for r in added_all)
+                            print(f"✅ Updated: {old_name} → {len(added_all)} matches: {names}")
                     else:
                         print("⚠️  No change made")
                 else:
@@ -10480,16 +10988,27 @@ if ($hwnd -ne [IntPtr]::Zero) {{
                 continue
             elif selection_lower == 'n':
                 # Add new author
+                print(
+                    "Tip: D. Fischer, DH Fischer, D.H. Fischer, "
+                    "[Fischer, David Hacket], David Hacket Fischer"
+                )
                 new_author = input("\nEnter new author name: ").strip()
                 if new_author:
-                    resolved = self._resolve_author_list_entries(new_author)
-                    author_info.extend(resolved)
+                    typed = parse_author_list(new_author) or [new_author]
+                    added_all = []
+                    for typed_name in typed:
+                        resolved = self._resolve_author_list_entries(typed_name)
+                        added_all.extend(
+                            self._extend_author_info_deduped(author_info, resolved)
+                        )
                     authors = [info['name'] for info in author_info]
-                    if len(resolved) == 1:
-                        print(f"✅ Added: {resolved[0]['name']}")
+                    if not added_all:
+                        print(f"⚠️  Already on the list: {typed[0]}")
+                    elif len(added_all) == 1:
+                        print(f"✅ Added: {added_all[0]['name']}")
                     else:
-                        names = ', '.join(r['name'] for r in resolved)
-                        print(f"✅ Added {len(resolved)} matches: {names}")
+                        names = ', '.join(r['name'] for r in added_all)
+                        print(f"✅ Added {len(added_all)} matches: {names}")
                 else:
                     print("⚠️  No author name entered")
                 print()  # Blank line before showing list again
@@ -10713,7 +11232,7 @@ if ($hwnd -ne [IntPtr]::Zero) {{
             elif choice == 'd':
                 return ('skip', None)
             elif choice == 'z':
-                return ('back', None)
+                return ('back_to_authors', None)
             elif choice == 'r':
                 return ('restart', None)
             elif choice == 'q':
@@ -10787,11 +11306,22 @@ if ($hwnd -ne [IntPtr]::Zero) {{
                 # Use semicolons to separate author names (since names may contain commas)
                 print(f"\nCurrent authors: {'; '.join(current_authors)}")
                 print(Colors.colorize(
-                    "Enter authors (one per line; empty line=keep current, space or '-' alone=clear all):",
+                    "Enter authors (one per line; empty line=keep current, space or '-' alone=clear all).",
+                    ColorScheme.ACTION
+                ))
+                print(Colors.colorize(
+                    "Forms: D. Fischer, DH Fischer, D.H. Fischer, [Fischer, David Hacket], David Hacket Fischer",
                     ColorScheme.ACTION
                 ))
             else:
-                print(Colors.colorize("\nEnter authors (one per line, empty line to finish):", ColorScheme.ACTION))
+                print(Colors.colorize(
+                    "\nEnter authors (one per line, empty line to finish):",
+                    ColorScheme.ACTION
+                ))
+                print(Colors.colorize(
+                    "Forms: D. Fischer, DH Fischer, D.H. Fischer, [Fischer, David Hacket], David Hacket Fischer",
+                    ColorScheme.ACTION
+                ))
             authors = []
             while True:
                 try:
@@ -10806,12 +11336,17 @@ if ($hwnd -ne [IntPtr]::Zero) {{
                     author = author_raw.strip()
                     if not author:
                         break
-                    authors.append(author)
+                    parsed_list = parse_author_list(author) or [author]
+                    for p in parsed_list:
+                        entries = self._resolve_author_list_entries(p)
+                        for entry in entries:
+                            authors.append(entry.get('name') or p)
                 except (KeyboardInterrupt, EOFError):
                     print("\n❌ Cancelled")
                     return None
             if authors:
                 enhanced_metadata['authors'] = authors
+                enhanced_metadata['_authors_user_edited'] = True
             # If user skipped and no current authors, leave empty
         except (KeyboardInterrupt, EOFError):
             print("\n❌ Cancelled")
@@ -11450,8 +11985,8 @@ if ($hwnd -ne [IntPtr]::Zero) {{
         for creator in creators:
             if not isinstance(creator, dict):
                 continue
-            first = (creator.get('firstName') or '').strip()
-            last = (creator.get('lastName') or '').strip()
+            first = as_name_str(creator.get('firstName'))
+            last = as_name_str(creator.get('lastName'))
             if not first and not last:
                 continue
             name = f"{last}, {first}" if first and last else (last or first)
@@ -11731,7 +12266,7 @@ if ($hwnd -ne [IntPtr]::Zero) {{
         return extraction_result
     
     def _detect_language_from_filename(self, pdf_path: Path) -> Optional[str]:
-        """Detect language from filename prefix (NO_, EN_, DE_, etc.)
+        """Detect language from filename prefix (NO_, EN_, DE_, SV_/SE_, etc.)
         
         Args:
             pdf_path: Path to PDF file
@@ -11740,17 +12275,7 @@ if ($hwnd -ne [IntPtr]::Zero) {{
             ISO 639-1 language code (no, en, de, fi, sv, da) for Zotero compatibility
         """
         filename = pdf_path.name.upper()
-        # Map filename prefixes to ISO 639-1 language codes (for Zotero compatibility)
-        language_map = {
-            'NO_': 'no',  # Norwegian
-            'EN_': 'en',  # English
-            'DE_': 'de',  # German
-            'FI_': 'fi',  # Finnish
-            'SV_': 'sv',  # Swedish (ISO code is 'sv')
-            'DA_': 'da'   # Danish
-        }
-        
-        for prefix, lang_code in language_map.items():
+        for prefix, lang_code in SCAN_LANGUAGE_MAP.items():
             if filename.startswith(prefix):
                 return lang_code
         

@@ -4,6 +4,7 @@ Test script for filename length limit with Ollama shortening.
 """
 
 import sys
+import pytest
 from pathlib import Path
 
 # Add project root to path
@@ -11,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from shared_tools.utils.filename_generator import create_filename_generator
 
+# Calls the real Ollama on p1; one run takes about 4 minutes.
+@pytest.mark.timeout(600)
 def test_filename_length_limit():
     """Test filename length enforcement."""
     gen = create_filename_generator()

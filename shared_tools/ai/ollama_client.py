@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from shared_tools.config.io import read_config_files
 from shared_tools.utils.identifier_validator import IdentifierValidator
+from shared_tools.utils.author_name_splitter import lastname_in_text
 
 
 class OllamaClient:
@@ -258,11 +259,17 @@ class OllamaClient:
                 'EN': 'English', 
                 'DE': 'German',
                 'FI': 'Finnish',
-                'SV': 'Swedish'  # Swedish (matches filename prefix SV_ and ISO code sv)
+                'SV': 'Swedish',  # ISO 639-1 / SV_ prefix
+                'SE': 'Swedish',  # country-style alias
+                'DA': 'Danish',
             }
+            lang_key = language.upper()
+            # Normalize SE alias and lowercase ISO codes to the instruction keys
+            if lang_key in ('SE', 'SV'):
+                lang_key = 'SV'
             lang_name = lang_map.get(language.upper(), language.upper())
             
-            if language.upper() == 'NO':
+            if lang_key == 'NO':
                 language_instructions = f"""
 LANGUAGE CONTEXT: This document is in {lang_name}.
 - Author patterns: "Av [Name]", "Forfatter: [Name]", "[Name] og [Name]"
@@ -270,7 +277,7 @@ LANGUAGE CONTEXT: This document is in {lang_name}.
 - Common terms: "Forlag" (publisher), "Tidsskrift" (journal), "Kapittel" (chapter)
 - Extract authors, titles, and metadata in {lang_name} format
 """
-            elif language.upper() == 'DE':
+            elif lang_key == 'DE':
                 language_instructions = f"""
 LANGUAGE CONTEXT: This document is in {lang_name}.
 - Author patterns: "Von [Name]", "Autor: [Name]", "[Name] und [Name]"
@@ -278,7 +285,7 @@ LANGUAGE CONTEXT: This document is in {lang_name}.
 - Common terms: "Verlag" (publisher), "Zeitschrift" (journal), "Kapitel" (chapter)
 - Extract authors, titles, and metadata in {lang_name} format
 """
-            elif language.upper() == 'FI':
+            elif lang_key == 'FI':
                 language_instructions = f"""
 LANGUAGE CONTEXT: This document is in Finnish.
 - Author patterns: "Tekijä:", "Tekijät:", "[Name] ja [Name]" (and)
@@ -286,13 +293,21 @@ LANGUAGE CONTEXT: This document is in Finnish.
 - Common terms: "Kustantaja" (publisher), "Lehti"/"Aikakauslehti" (journal), "Luku" (chapter)
 - Extract authors, titles, and metadata in Finnish format
 """
-            elif language.upper() == 'SV':
+            elif lang_key == 'SV':
                 language_instructions = f"""
 LANGUAGE CONTEXT: This document is in Swedish.
 - Author patterns: "Av [Name]", "Av: [Name]", "[Name] och [Name]"
 - Date formats: "23 april 2025", "23.4.2025", "2025-04-23"
 - Common terms: "Förlag" (publisher), "Tidskrift" (journal), "Kapitel" (chapter)
 - Extract authors, titles, and metadata in Swedish format
+"""
+            elif lang_key == 'DA':
+                language_instructions = f"""
+LANGUAGE CONTEXT: This document is in Danish.
+- Author patterns: "Af [Name]", "Forfatter: [Name]", "[Name] og [Name]"
+- Date formats: "23. april 2025", "23.4.2025", "2025-04-23"
+- Common terms: "Forlag" (publisher), "Tidsskrift" (journal), "Kapitel" (chapter)
+- Extract authors, titles, and metadata in Danish format
 """
         
         # Base instructions - CRITICAL: emphasize NOT inventing authors
@@ -446,10 +461,13 @@ Remember: Return ONLY the JSON object. No explanatory text before or after. Use 
             # Check if at least the last name appears in text
             if len(name_parts) >= 1:
                 last_name = name_parts[-1].lower() if name_parts else ""
-                if last_name and len(last_name) > 2:  # Only check if last name is substantial
-                    if last_name in text_lower:
-                        validated_authors.append(author_clean)
-                        continue
+                # Short/digit last names (e.g. "6") use word-boundary only;
+                # longer names may use substring (legacy).
+                if last_name and lastname_in_text(
+                    last_name, text_lower, allow_substring_if_long=True
+                ):
+                    validated_authors.append(author_clean)
+                    continue
             
             # If we get here, author name not found in text - likely hallucinated
             # Log it but don't include in validated list

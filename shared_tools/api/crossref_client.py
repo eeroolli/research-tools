@@ -232,16 +232,12 @@ class CrossRefClient:
             query_terms.append(clean_title)
         
         if authors and len(authors) > 0:
-            # Extract last name from first author
+            # Extract last name from first author (initials / brackets OK)
             first_author = authors[0]
-            if first_author and first_author.strip():
-                # Handle "Last, First" or "First Last" formats
-                if ',' in first_author:
-                    last_name = first_author.split(',')[0].strip()
-                elif ' ' in first_author:
-                    last_name = first_author.split()[-1].strip()
-                else:
-                    last_name = first_author.strip()
+            if first_author and str(first_author).strip():
+                from shared_tools.utils.author_name import parse_author_name
+                parsed = parse_author_name(str(first_author))
+                last_name = parsed.last_name or str(first_author).strip()
                 if last_name:
                     query_terms.append(last_name)
         

@@ -5,10 +5,29 @@ navigation system. Pages are self-contained units with display, input validation
 and navigation handlers.
 """
 
+from pathlib import Path
 from typing import Dict, List
 from shared_tools.ui.navigation import Page, NavigationResult
 from shared_tools.utils.filename_generator import FilenameGenerator
 from shared_tools.utils.enrichment_ui import parse_index_selection, clear_enrichment_context
+from shared_tools.pdf.trim_pages import format_page_list
+
+
+def _preprocess_restart_source(ctx, daemon) -> Path:
+    """Original two-up scan for preprocess restarts — never the already-split working PDF."""
+    src = getattr(daemon, '_original_scan_path', None)
+    if src is not None and Path(src).exists():
+        return Path(src)
+    return Path(ctx.get('original_pdf') or ctx['pdf_path'])
+
+
+def _store_preprocess_restart_result(ctx, daemon, processed_pdf, new_state) -> None:
+    """Update preview context and daemon reuse state after a preprocess restart."""
+    ctx['processed_pdf'] = processed_pdf
+    ctx['preprocessing_state'] = new_state
+    ctx['original_pdf'] = _preprocess_restart_source(ctx, daemon)
+    daemon._working_pdf = processed_pdf
+    daemon._preprocessing_state = new_state
 
 
 def create_review_and_proceed_page(daemon) -> Page:
@@ -1093,7 +1112,6 @@ def create_proposed_actions_page(daemon) -> Page:
         
         # Step 1: Reuse early preprocessing from process_paper when available
         # (avoids a second split/trim pass on an already-corrected PDF).
-        from pathlib import Path
         early_pdf = getattr(daemon, '_working_pdf', None)
         early_state = getattr(daemon, '_preprocessing_state', None)
         if (
@@ -1121,6 +1139,7 @@ def create_proposed_actions_page(daemon) -> Page:
         try:
             import json, os, time
             log_path = r'f:\prog\research-tools\.cursor\debug.log' if os.name == 'nt' else '/mnt/f/prog/research-tools/.cursor/debug.log'
+            restart_src = _preprocess_restart_source(ctx, daemon)
             with open(log_path, 'a', encoding='utf-8') as f:
                 f.write(json.dumps({
                     'sessionId': 'debug-session',
@@ -1131,7 +1150,7 @@ def create_proposed_actions_page(daemon) -> Page:
                     'data': {
                         'processed_pdf': str(processed_pdf) if processed_pdf else None,
                         'processed_pdf_is_original': str(processed_pdf) == str(pdf_path) if processed_pdf else False,
-                        'original_pdf': str(pdf_path),
+                        'original_pdf': str(restart_src),
                         'split_succeeded': preprocessing_state.get('split_succeeded', False),
                         'split_attempted': preprocessing_state.get('split_attempted', False),
                         'split_method': preprocessing_state.get('split_method', 'none')
@@ -1143,7 +1162,7 @@ def create_proposed_actions_page(daemon) -> Page:
         
         # Store processed PDF and state in context for preview page
         ctx['processed_pdf'] = processed_pdf
-        ctx['original_pdf'] = pdf_path
+        ctx['original_pdf'] = _preprocess_restart_source(ctx, daemon)
         ctx['preprocessing_state'] = preprocessing_state
         
         # Navigate to PDF preview page
@@ -1207,7 +1226,6 @@ def create_pdf_conflict_decision_page(daemon) -> Page:
         return candidates[0]
 
     def _preprocess_then_show_preview(ctx):
-        from pathlib import Path
         pdf_path = ctx['pdf_path']
         early_pdf = getattr(daemon, '_working_pdf', None)
         early_state = getattr(daemon, '_preprocessing_state', None)
@@ -1228,7 +1246,7 @@ def create_pdf_conflict_decision_page(daemon) -> Page:
             )
 
         ctx['processed_pdf'] = processed_pdf
-        ctx['original_pdf'] = pdf_path
+        ctx['original_pdf'] = _preprocess_restart_source(ctx, daemon)
         ctx['preprocessing_state'] = preprocessing_state
         return NavigationResult.show_page('pdf_preview')
 
@@ -1408,7 +1426,13 @@ def create_pdf_preview_page(daemon) -> Page:
         else:
             split_status = "✗ Not applied"
         
-        trim_status = "✓ Applied" if preprocessing_state.get('trim_leading', False) else "✗ Not applied"
+        trim_pages = preprocessing_state.get('trim_pages') or []
+        if preprocessing_state.get('trim_leading', False) and trim_pages:
+            trim_status = f"✓ Applied (pages {format_page_list(trim_pages)})"
+        elif preprocessing_state.get('trim_leading', False):
+            trim_status = "✓ Applied"
+        else:
+            trim_status = "✗ Not applied"
         
         lines = [
             "",
@@ -1430,7 +1454,7 @@ def create_pdf_preview_page(daemon) -> Page:
         # If the preview looks wrong, rerun with gutter detection + border removal.
         if preprocessing_state.get('split_method', 'none') == '50-50':
             option_num += 1
-            lines.append(f"  [{option_num}] Improve split (gutter detection + border removal)")
+            lines.append(f"  [{option_num}] Improve border detection and split")
         
         if preprocessing_state.get('border_removal', False):
             option_num += 1
@@ -1444,10 +1468,12 @@ def create_pdf_preview_page(daemon) -> Page:
             option_num += 1
             lines.append(f"  [{option_num}] Use 50/50 split instead")
         
-        # Show "Add trimming" if not applied, "Drop trimming" if applied
+        # Show "Add trimming" if not applied; "Drop" + "Add more" if applied
         if preprocessing_state.get('trim_leading', False):
             option_num += 1
             lines.append(f"  [{option_num}] Drop trimming")
+            option_num += 1
+            lines.append(f"  [{option_num}] Add more pages to trim")
         else:
             option_num += 1
             lines.append(f"  [{option_num}] Add trimming")
@@ -1500,6 +1526,8 @@ def create_pdf_preview_page(daemon) -> Page:
                 return _handle_drop_trimming(ctx, daemon)
             elif action == 'add_trim':
                 return _handle_add_trimming(ctx, daemon)
+            elif action == 'add_more_trim':
+                return _handle_add_more_trimming(ctx, daemon)
             elif action == 'manual_split':
                 return _handle_manual_split(ctx, daemon)
             elif action == 'separate_documents':
@@ -1548,7 +1576,7 @@ def create_pdf_preview_page(daemon) -> Page:
             'z': handler_z
         },
         default='1',
-        back_page='pdf_preview',
+        back_page='proposed_actions',
         quit_action=quit_action,
         timeout_seconds=daemon.prompt_timeout * 2  # 2x timeout for PDF inspection
     )
@@ -1558,7 +1586,7 @@ def _get_pdf_preview_option_action(option_num: int, preprocessing_state: dict) -
     """Determine what action corresponds to an option number based on current state.
     
     Returns: 'accept', 'drop_border', 'drop_split', 'use_5050', 'drop_trim', 'add_trim',
-    'manual_split', 'separate_documents', or None
+    'add_more_trim', 'manual_split', 'separate_documents', or None
     """
     if option_num == 1:
         return 'accept'
@@ -1585,12 +1613,17 @@ def _get_pdf_preview_option_action(option_num: int, preprocessing_state: dict) -
         if option_count == option_num:
             return 'use_5050'
     
-    # Handle trimming: "Drop trimming" if applied, "Add trimming" if not applied
-    option_count += 1
-    if option_count == option_num:
-        if preprocessing_state.get('trim_leading', False):
+    # Trimming: Add, or Drop + Add more
+    if preprocessing_state.get('trim_leading', False):
+        option_count += 1
+        if option_count == option_num:
             return 'drop_trim'
-        else:
+        option_count += 1
+        if option_count == option_num:
+            return 'add_more_trim'
+    else:
+        option_count += 1
+        if option_count == option_num:
             return 'add_trim'
     
     # Manual split option - always available
@@ -1629,7 +1662,7 @@ def _handle_separate_documents(ctx, daemon):
 
 def _handle_drop_border_removal(ctx, daemon):
     """Handler for dropping border removal - reprocess PDF."""
-    original_pdf = ctx['pdf_path']
+    original_pdf = _preprocess_restart_source(ctx, daemon)
     preprocessing_state = ctx.get('preprocessing_state', {}).copy()
     preprocessing_state['border_removal'] = False
     print("\n🔄 Restarting preprocessing without border removal...")
@@ -1638,19 +1671,19 @@ def _handle_drop_border_removal(ctx, daemon):
         original_pdf,
         border_removal=False,
         split_method=preprocessing_state.get('split_method', 'auto'),
-        trim_leading=preprocessing_state.get('trim_leading', True),
+        trim_leading=False,
         manual_split_ratio=preprocessing_state.get('manual_split_ratio'),
+        trim_pages=preprocessing_state.get('trim_pages') or None,
     )
     
-    ctx['processed_pdf'] = processed_pdf
-    ctx['preprocessing_state'] = new_state
+    _store_preprocess_restart_result(ctx, daemon, processed_pdf, new_state)
     # Stay on preview page to show updated result
     return NavigationResult.show_page('pdf_preview')
 
 
 def _handle_drop_split(ctx, daemon):
     """Handler for dropping split - reprocess PDF."""
-    original_pdf = ctx['pdf_path']
+    original_pdf = _preprocess_restart_source(ctx, daemon)
     preprocessing_state = ctx.get('preprocessing_state', {}).copy()
     preprocessing_state['split_method'] = 'none'
     print("\n🔄 Restarting preprocessing without split...")
@@ -1659,17 +1692,17 @@ def _handle_drop_split(ctx, daemon):
         original_pdf,
         border_removal=preprocessing_state.get('border_removal', True),
         split_method='none',
-        trim_leading=preprocessing_state.get('trim_leading', True)
+        trim_leading=False,
+        trim_pages=preprocessing_state.get('trim_pages') or None,
     )
     
-    ctx['processed_pdf'] = processed_pdf
-    ctx['preprocessing_state'] = new_state
+    _store_preprocess_restart_result(ctx, daemon, processed_pdf, new_state)
     return NavigationResult.show_page('pdf_preview')
 
 
 def _handle_use_5050_split(ctx, daemon):
     """Handler for using 50/50 split instead - reprocess PDF."""
-    original_pdf = ctx['pdf_path']
+    original_pdf = _preprocess_restart_source(ctx, daemon)
     preprocessing_state = ctx.get('preprocessing_state', {}).copy()
     print("\n🔄 Restarting preprocessing with 50/50 split...")
     
@@ -1677,35 +1710,36 @@ def _handle_use_5050_split(ctx, daemon):
         original_pdf,
         border_removal=preprocessing_state.get('border_removal', True),
         split_method='50-50',
-        trim_leading=preprocessing_state.get('trim_leading', True)
+        trim_leading=False,
+        trim_pages=preprocessing_state.get('trim_pages') or None,
     )
     
-    ctx['processed_pdf'] = processed_pdf
-    ctx['preprocessing_state'] = new_state
+    _store_preprocess_restart_result(ctx, daemon, processed_pdf, new_state)
     return NavigationResult.show_page('pdf_preview')
 
 
 def _handle_improve_split_gutter_and_borders(ctx, daemon):
     """Handler for rerunning split using gutter detection + border removal."""
-    original_pdf = ctx['pdf_path']
+    original_pdf = _preprocess_restart_source(ctx, daemon)
     preprocessing_state = ctx.get('preprocessing_state', {}).copy()
-    print("\n🔄 Improving split (gutter detection + border removal)...")
+    print("\n🔄 Improving border detection and split...")
     
     processed_pdf, new_state = daemon._preprocess_pdf_with_options(
         original_pdf,
         border_removal=True,
         split_method='auto',
-        trim_leading=preprocessing_state.get('trim_leading', True)
+        trim_leading=False,
+        trim_pages=preprocessing_state.get('trim_pages') or None,
+        manual_split_ratio=preprocessing_state.get('manual_split_ratio'),
     )
     
-    ctx['processed_pdf'] = processed_pdf
-    ctx['preprocessing_state'] = new_state
+    _store_preprocess_restart_result(ctx, daemon, processed_pdf, new_state)
     return NavigationResult.show_page('pdf_preview')
 
 
 def _handle_drop_trimming(ctx, daemon):
     """Handler for dropping trimming - reprocess PDF."""
-    original_pdf = ctx['pdf_path']
+    original_pdf = _preprocess_restart_source(ctx, daemon)
     preprocessing_state = ctx.get('preprocessing_state', {}).copy()
     print("\n🔄 Restarting preprocessing without trimming...")
     
@@ -1715,16 +1749,16 @@ def _handle_drop_trimming(ctx, daemon):
         split_method=preprocessing_state.get('split_method', 'auto'),
         trim_leading=False,
         manual_split_ratio=preprocessing_state.get('manual_split_ratio'),
+        trim_pages=None,
     )
     
-    ctx['processed_pdf'] = processed_pdf
-    ctx['preprocessing_state'] = new_state
+    _store_preprocess_restart_result(ctx, daemon, processed_pdf, new_state)
     return NavigationResult.show_page('pdf_preview')
 
 
 def _handle_add_trimming(ctx, daemon):
-    """Handler for adding trimming - reprocess PDF."""
-    original_pdf = ctx['pdf_path']
+    """Handler for adding trimming - reprocess PDF (prompts; no stored list)."""
+    original_pdf = _preprocess_restart_source(ctx, daemon)
     preprocessing_state = ctx.get('preprocessing_state', {}).copy()
     print("\n🔄 Restarting preprocessing with trimming...")
     
@@ -1734,16 +1768,41 @@ def _handle_add_trimming(ctx, daemon):
         split_method=preprocessing_state.get('split_method', 'auto'),
         trim_leading=True,
         manual_split_ratio=preprocessing_state.get('manual_split_ratio'),
+        trim_pages=None,
     )
     
-    ctx['processed_pdf'] = processed_pdf
-    ctx['preprocessing_state'] = new_state
+    _store_preprocess_restart_result(ctx, daemon, processed_pdf, new_state)
+    return NavigationResult.show_page('pdf_preview')
+
+
+def _handle_add_more_trimming(ctx, daemon):
+    """Add more pages to an existing trim list (map from current preview)."""
+    original_pdf = _preprocess_restart_source(ctx, daemon)
+    preprocessing_state = ctx.get('preprocessing_state', {}).copy()
+    current_pdf = ctx.get('processed_pdf') or ctx.get('pdf_path')
+    unioned = daemon._prompt_add_more_trim_pages(
+        Path(current_pdf),
+        list(preprocessing_state.get('trim_pages') or []),
+    )
+    if unioned is None:
+        return NavigationResult.show_page('pdf_preview')
+    
+    print("\n🔄 Restarting preprocessing with updated trim...")
+    processed_pdf, new_state = daemon._preprocess_pdf_with_options(
+        original_pdf,
+        border_removal=preprocessing_state.get('border_removal', False),
+        split_method=preprocessing_state.get('split_method', 'none'),
+        trim_leading=False,
+        manual_split_ratio=preprocessing_state.get('manual_split_ratio'),
+        trim_pages=unioned,
+    )
+    _store_preprocess_restart_result(ctx, daemon, processed_pdf, new_state)
     return NavigationResult.show_page('pdf_preview')
 
 
 def _handle_manual_split(ctx, daemon):
     """Handler for manual split - prompt for ratio, then restart full pipeline."""
-    original_pdf = ctx['pdf_path']
+    original_pdf = _preprocess_restart_source(ctx, daemon)
     preprocessing_state = ctx.get('preprocessing_state', {}).copy()
     
     print("\n📐 Manual Split Definition")
@@ -1773,18 +1832,17 @@ def _handle_manual_split(ctx, daemon):
             print("\n❌ Cancelled")
             return NavigationResult.show_page('pdf_preview')
     
-    # Restart from original: border → manual split → trim (re-applies prior trim if set)
+    # Restart from original: border → manual split → silent trim if list set
     print("\n🔄 Restarting preprocessing with manual split...")
     processed_pdf, new_state = daemon._preprocess_pdf_with_options(
         original_pdf,
         border_removal=preprocessing_state.get('border_removal', False),
         split_method='manual',
-        trim_leading=preprocessing_state.get('trim_leading', False),
+        trim_leading=False,
         manual_split_ratio=ratio,
+        trim_pages=preprocessing_state.get('trim_pages') or None,
     )
-    ctx['processed_pdf'] = processed_pdf
-    ctx['preprocessing_state'] = new_state
-    ctx['original_pdf'] = original_pdf
+    _store_preprocess_restart_result(ctx, daemon, processed_pdf, new_state)
     return NavigationResult.show_page('pdf_preview')
 
 

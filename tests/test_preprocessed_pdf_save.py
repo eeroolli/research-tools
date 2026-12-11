@@ -79,7 +79,7 @@ def test_save_preprocessed_pdf_overwrites_existing(
     doc = _FakeDoc(b"new-content")
     daemon._save_preprocessed_pdf(doc, out_path)
 
-    assert close_calls == ["closed"]
+    assert close_calls == []
     assert out_path.read_bytes() == b"new-content"
     assert not out_path.with_suffix(".tmp.pdf").exists()
 
@@ -87,24 +87,28 @@ def test_save_preprocessed_pdf_overwrites_existing(
 def test_save_preprocessed_pdf_releases_lock_before_replace(
     daemon: PaperProcessorDaemon, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """On Windows a viewer lock raises PermissionError; close tabs then retry."""
     out_path = tmp_path / "PREPROCESSED_test_split.pdf"
     out_path.write_bytes(b"locked")
 
-    lock_file = open(out_path, "r+b")
-    try:
-        close_calls: list[str] = []
+    close_calls: list[str] = []
+    monkeypatch.setattr(daemon, "_close_pdf_viewer", lambda: close_calls.append("closed"))
 
-        def release_lock() -> None:
-            close_calls.append("closed")
-            lock_file.close()
+    real_replace = Path.replace
+    attempts = {"n": 0}
 
-        monkeypatch.setattr(daemon, "_close_pdf_viewer", release_lock)
+    def replace_once_locked(self: Path, target: Path) -> Path:
+        attempts["n"] += 1
+        # with_suffix('.tmp.pdf') yields name …tmp.pdf (suffix is still .pdf)
+        if attempts["n"] == 1 and self.name.endswith(".tmp.pdf"):
+            raise PermissionError("simulated viewer lock")
+        return real_replace(self, target)
 
-        doc = _FakeDoc(b"replaced")
-        daemon._save_preprocessed_pdf(doc, out_path)
+    monkeypatch.setattr(Path, "replace", replace_once_locked)
 
-        assert close_calls == ["closed"]
-        assert out_path.read_bytes() == b"replaced"
-    finally:
-        if not lock_file.closed:
-            lock_file.close()
+    doc = _FakeDoc(b"replaced")
+    daemon._save_preprocessed_pdf(doc, out_path)
+
+    assert close_calls == ["closed"]
+    assert out_path.read_bytes() == b"replaced"
+    assert not out_path.with_suffix(".tmp.pdf").exists()

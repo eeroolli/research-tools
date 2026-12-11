@@ -78,7 +78,7 @@ This activates the WSL `research-tools` environment and runs the legacy WSL laun
     - `NO_20251011_143522_3.pdf`
     - `DE_20251011_143522_2.pdf`
    **If Epson doesn't support this pattern:**
-  - Use any pattern that includes language prefix (EN_, NO_, DE_, SV_, DA_, FI_)
+  - Use any pattern that includes language prefix (EN_, NO_, DE_, SV_/SE_, DA_, FI_)
   - Daemon will detect files starting with these prefixes
 
 
@@ -135,7 +135,7 @@ You can create similar profiles for other languages (Norwegian, German, etc.):
 - Each with: exactly same settings as the English ones, except: 
 - Norwegian Portrait: Prefix `NO_`
 - German Portrait: Prefix `DE_`
-- Swedish Portrait: Prefix `SV_`
+- Swedish Portrait: Prefix `SV_` (alias `SE_` also accepted; both map to ISO `sv`)
 - Danish Portrait: Prefix `DA_`
 - Finnish Portrait: Prefix `FI_`
 - And so on...
@@ -316,18 +316,30 @@ You can create similar profiles for other languages (Norwegian, German, etc.):
 
 ## Two-up (`_double`) scans and automatic splitting
 
-Scans whose filenames contain `_double` (for example `EN_20260312-130734_001_double.pdf`)
-are treated as two-up pages and are split automatically during the PDF preprocessing step:
+You decide at the scanner whether a scan is split: the landscape profile ends the filename
+with `_double` (for example `EN_20260312-130734_001_double.pdf`; a counter such as
+`_double_2.pdf` also works). The daemon decides in this order:
+
+1. `_double` in the file name: always split (fast 50/50).
+2. No `_double`, but page 1 looks like a two-page spread: also split (fast 50/50).
+3. Otherwise: no split.
+
+Only landscape pages are cut; portrait pages in the same PDF are kept as they are.
 
 - **When it happens**
   - At the **start** of processing a scan (after any document-separator check, **before** metadata extraction / GROBID / online search), the daemon runs a **PDF PREPROCESSING** phase.
-  - If the original filename contains `_double`, preprocessing will **always attempt to split** the scan into single pages using a fast **50/50 geometric** split without border removal. From **PDF PREVIEW**, choose **Improve split (gutter detection + border removal)** when the pages need a content-aware split.
+  - The first pass uses the fast 50/50 geometric split without border removal. From **PDF PREVIEW**, choose **Improve border detection and split** when the pages need a content-aware split.
 - **What you see in the terminal**
   - A `PDF PREPROCESSING` header appears near the beginning of processing (before GREP/GROBID).
   - For `_double` scans you should see:
-    - `Auto-splitting due to '_double' in filename...`
+    - `Auto-splitting due to '_double' filename...`
   - In the preprocessing preview menu, the `Current preprocessing` section shows:
-    - `Split: ✓ Applied (50/50 geometric)` after the initial pass, or `Split: ✓ Applied (gutter detection)` after using **Improve split**.
+    - `Split: ✓ Applied (50/50 geometric)` after the initial pass, or `Split: ✓ Applied (gutter detection)` after using **Improve border detection and split**.
+- **When you adjust preprocessing from PDF PREVIEW**
+  - Each change reruns the complete preprocessing from the original scan (border removal, split, trim), not from the already split or trimmed preview. This prevents repeated splitting or cumulative trimming.
+  - The same rule applies in the second PDF PREVIEW, after PROPOSED ACTIONS.
+  - A manual split is entered as the left-page percentage from `30` to `70` (for example, `52` means `52/48`).
+  - Adding or dropping trimming, or dropping border removal, keeps an active manual split ratio.
 - **How it is logged**
   - The CSV log at `data/logs/scanned_papers_log.csv` contains a `split` column:
     - `"yes"`  – split was attempted and succeeded.

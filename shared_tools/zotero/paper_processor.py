@@ -22,6 +22,7 @@ from difflib import SequenceMatcher
 sys.path.insert(0, str(Path(__file__).parent.parent.parent))
 
 from shared_tools.config.io import read_config_files
+from shared_tools.utils.author_name import parse_author_name
 
 
 class ZoteroPaperProcessor:
@@ -218,23 +219,16 @@ class ZoteroPaperProcessor:
         # Determine item type
         item_type = self.determine_item_type(metadata)
         
-        # Build creators list
+        # Build creators list (initials / Last, First / brackets OK)
         creators = []
         for author in metadata.get('authors', []):
-            # Split "LastName, FirstName" or "FirstName LastName"
-            if ',' in author:
-                parts = author.split(',', 1)
-                last_name = parts[0].strip()
-                first_name = parts[1].strip() if len(parts) > 1 else ''
-            else:
-                parts = author.rsplit(' ', 1)
-                first_name = parts[0].strip() if len(parts) > 1 else ''
-                last_name = parts[-1].strip()
-            
+            if not isinstance(author, str) or not author.strip():
+                continue
+            parsed = parse_author_name(author)
             creators.append({
                 'creatorType': 'author',
-                'firstName': first_name,
-                'lastName': last_name
+                'firstName': parsed.given_name,
+                'lastName': parsed.last_name or author.strip(),
             })
         
         # Build item template
